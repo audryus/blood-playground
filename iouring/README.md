@@ -94,3 +94,28 @@ at once with 20 requests each. `http_tests.blood` tests the parser alone.
 - 300 concurrent curls: the open-fd count is 6 before and 6 after (no leaked sockets).
 
 Not done: chunked request bodies, timeouts for idle connections, TLS, more than one ring/thread.
+
+## History
+
+Newest last. Numbers are on a Ryzen 5 8500G over loopback; see `bench/README.md` for the method.
+
+### 1. First version: one ring, one thread (2026-12-25, `b713110`)
+
+Goal: an HTTP server where the kernel does the socket I/O through io_uring and Blood only
+handles the messages, tested like Go's `httptest`. Blood's std already wraps io_uring
+(`std.sys.Uring`), so no C was needed. Built `server.blood` (accept, multishot RECV into
+provided buffers, SEND, stop through an eventfd), the parser, `httptest` and a small client,
+plus 15 tests. Most of the work was learning Blood's thread rules (see "Blood things learned
+the hard way").
+
+### 2. Benchmark against Go net/http (2026-12-25)
+
+Added `bench/`: the same routes in Go `net/http`, a raw-TCP load generator and `bench.py`. On
+one CPU, Blood did 276k req/s on small GETs against Go's 121k (2.3x), and 143k against 42k
+(3.4x) on 16 KiB POSTs, with a quarter of the p99 and a fifth of the memory. Go with 6
+threads still won small GETs (353k) while using about 4.8 CPUs.
+
+`/proc/stat` showed why one Blood thread stops at about 276k: its CPU is 99% busy, and only 8%
+of that is Blood's code. The other 89% is the kernel's TCP and io_uring work (55% system, 34%
+softirq). So parsing faster or using more io_uring tricks on one ring can't help much. The next
+step is more cores.
