@@ -1,0 +1,51 @@
+# Blood playground
+
+Small proofs of concept, tests and benchmarks for the [Blood](https://github.com/anomalyco/blood)
+programming language: to learn it, and to see how it does against other tools. Each folder is
+its own project. Nothing here is production code.
+
+## Projects
+
+| folder | what it is | headline |
+|---|---|---|
+| [`hello/`](hello) | First steps: structs, enums, "methods", services and layers | `blood run` prints a few shapes |
+| [`ui-bench/`](ui-bench) | The same small GUI app in Blood's `ui` and in Odin + Skald, measured on RAM, VRAM, CPU and GPU | Blood redraws only what changed: ~4% CPU animating vs Skald's ~77% |
+| [`browser-bench/`](browser-bench) | Blood Browser (headless, written in Blood) against headless Zen, taking screenshots of real pages | Faster and lighter on every page tried (e.g. 22 vs 152 MiB on example.com) |
+| [`iouring/`](iouring) | An HTTP/1.1 server on Linux **io_uring**, with Go-style `httptest` tests and a benchmark against Go `net/http` | One ring per thread: 696k req/s vs Go's 349k on the same 6 CPUs |
+| [`uringtcp/`](uringtcp) | A **two-way** TCP chat server on the same io_uring design: the server sends whenever it has something to say | Joins, leaves and messages are pushed to every client |
+
+The numbers come from one machine (Ryzen 5 8500G, RX 9070 XT, Linux 7.3, Hyprland), on
+2026-12-25. The benchmark READMEs give the method and the full tables, and `ui-bench`,
+`iouring` and `uringtcp` keep a History of what was tried in what order, mistakes included.
+
+## Getting started
+
+You need the Blood toolchain, 0.0.23 here. Install Blood as its
+[repository](https://github.com/anomalyco/blood) explains, then:
+
+```sh
+blood toolchain install 0.0.23
+blood toolchain default 0.0.23
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+Then, inside any project folder:
+
+```sh
+blood run          # run it
+blood test         # run its tests
+blood check        # type-check without running
+```
+
+`iouring/` and `uringtcp/` also have a Makefile (`make run`, `make test`, `make build`), and
+both need Linux with io_uring allowed (some containers and seccomp profiles block it).
+`ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood
+Browser and Zen. See their READMEs.
+
+## Learning Blood
+
+- `blood guide` gives an overview, `blood guide std` the standard library signatures, and
+  `blood guide list` all topics (ownership, effects, concurrency, testing, ...).
+- `hello/` is the gentlest start.
+- `iouring/README.md` has a list of "Blood things learned the hard way": thread rules,
+  linear types, `fork`, and error types.
