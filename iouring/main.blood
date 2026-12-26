@@ -1,7 +1,7 @@
 namespace iouring
 
-// Demo: `blood run iouring.main -- [PORT] [RINGS]` serves on 127.0.0.1:PORT (default 8080) with
-// RINGS rings, one per thread (default 1).
+// Demo: `RINGS=N blood run iouring.main -- [PORT]` serves on 127.0.0.1:PORT (default 8080) with
+// N io_uring rings, one per thread (default 1). Or: `make run RINGS=6 PORT=9000`.
 //     curl -i localhost:8080/hello
 //     curl -i -d 'hi there' localhost:8080/echo
 
@@ -21,7 +21,10 @@ pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks, iouring.Demo } {
         let args = std.os.args()
         let port: u64 = if args.len() > 0u64 { std.num.parse_u64(args[0u64]) ?? 8080u64 } else { 8080u64 }
-        let count: u64 = if args.len() > 1u64 { std.num.parse_u64(args[1u64]) ?? 1u64 } else { 1u64 }
+        let count: u64 = match std.sys.Env.var("RINGS") {
+            .Some(v) => std.num.parse_u64(v) ?? 1u64,
+            .None => 1u64,
+        }
         let rings = Rings.listen(Config { addr: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() } }, count)?
         defer Rings.close(move rings)
         std.sys.Stdio.eprintln("listening on http://127.0.0.1:${rings.addr.port()} with ${rings.count} ring(s)")

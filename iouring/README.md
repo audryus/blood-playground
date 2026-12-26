@@ -40,13 +40,17 @@ thread. The rings share nothing except the stop eventfd, so there are no locks.
 ## Run
 
 ```sh
-blood run                  # http://127.0.0.1:8080, 1 ring
-blood run iouring.main -- 9000 6    # port 9000, 6 rings
+make run                     # http://127.0.0.1:8080, 1 ring
+make run RINGS=6 PORT=9000   # 6 rings (one per thread) on port 9000
 curl -i localhost:8080/hello
 curl -i -d 'hi there' localhost:8080/echo
 
-blood build iouring.main --release -o build/iouring
+make test                    # blood test
+make build                   # release binary: RINGS=6 ./build/iouring 9000
+make bench                   # build everything and run bench/bench.py
 ```
+
+The ring count comes from the `RINGS` env var (default 1); the port is the first argument.
 
 ## Test
 
@@ -149,7 +153,7 @@ the rings share only one stop eventfd: no locks, no shared queue.
 
 To make that work, the handler changed from a `fn` value (not `Portable`, so it can't cross
 threads) to a `shareable service iouring.Handler`, provided as a layer. `httptest` grew
-`start_with(cfg, rings)`, the demo takes `[PORT] [RINGS]`, and two 4-ring tests were added
+`start_with(cfg, rings)`, the demo takes the ring count from `RINGS`, and two 4-ring tests were added
 (17 tests now).
 
 On the same 6 CPUs that Go used: 696k req/s on small GETs against Go's 349k (2x), and 272k

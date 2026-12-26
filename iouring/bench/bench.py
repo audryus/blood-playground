@@ -10,10 +10,10 @@ TICK = os.sysconf("SC_CLK_TCK")
 
 # (name, argv with {port}, CPUs, env)
 SERVERS = [
-    ("blood-1ring", [os.path.join(BUILD, "iouring"), "{port}", "1"], "0", {}),
+    ("blood-1ring", [os.path.join(BUILD, "iouring"), "{port}"], "0", {"RINGS": "1"}),
     ("go-1proc", [os.path.join(BUILD, "gosrv"), "{port}"], "0", {"GOMAXPROCS": "1"}),
-    ("blood-3rings", [os.path.join(BUILD, "iouring"), "{port}", "3"], "0,1,2,6,7,8", {}),
-    ("blood-6rings", [os.path.join(BUILD, "iouring"), "{port}", "6"], "0,1,2,6,7,8", {}),
+    ("blood-3rings", [os.path.join(BUILD, "iouring"), "{port}"], "0,1,2,6,7,8", {"RINGS": "3"}),
+    ("blood-6rings", [os.path.join(BUILD, "iouring"), "{port}"], "0,1,2,6,7,8", {"RINGS": "6"}),
     ("go-6proc", [os.path.join(BUILD, "gosrv"), "{port}"], "0,1,2,6,7,8", {"GOMAXPROCS": "6"}),
 ]
 WORKLOADS = [
