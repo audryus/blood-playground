@@ -1,0 +1,128 @@
+namespace ui_bench
+
+// UI bench: the same small app as odin-playground/ui-bench (Skald),
+// so both UI libraries can be compared on RAM, VRAM, CPU and GPU.
+//
+//   idle mode:    nothing changes, so the window should not redraw
+//   animate mode: a 60 Hz timer changes the state, so every frame redraws
+//
+// Start with `--animate` to begin in animate mode (measure.py uses it).
+// Add `--virtual` to show the rows with a virtual list (`v.list` + `ui.VList`),
+// which declares only the visible rows.
+
+const ROWS: u64 = 500
+const TICK_NS: u64 = 16_666_667 // 1/60 s
+const BAR_MAX: f32 = 300.0
+const WIN_W: f32 = 640.0
+const WIN_H: f32 = 520.0
+const ROW_H: f32 = 20.0
+// The list's height in points, a little more than it gets in a 640x520 window.
+const LIST_VIEW: f32 = 400.0
+// Points per wheel step on a mouse that does not report points.
+const WHEEL_STEP: f32 = 40.0
+
+@derive(Copy) enum Msg { Inc, Dec, Toggle, Tick, Scroll(f32) }
+
+struct State {
+    count: i64 = 0
+    animating: bool = false
+    ticks: u64 = 0
+    virtual: bool = false
+    // Scroll position and row heights of the virtual list; the app owns them.
+    list: ui.VList
+}
+
+fn new_list() -> ui.VList {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..ROWS {
+        heights.push(ui.engine.units(ROW_H))
+        heads.push(false)
+    }
+    ui.VList.from(ROWS, 0, heights, heads, LIST_VIEW, ROW_H * 4.0)
+}
+
+fn row_label(i: u64) -> str { "Row ${i + 1} · The quick brown fox jumps over the lazy dog" }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let track = v.style(ui.Style { bg: .Some(t.border), radius: 3.0 })
+    let fill = v.style(ui.Style { bg: .Some(t.accent), radius: 3.0 })
+    let list_bg = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.all(8.0) })
+
+    let mode = if s.animating { "Stop" } else { "Animate" }
+    let bar_w = BAR_MAX * (s.ticks % 120).to_f32() / 120.0
+
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("title", "UI bench — Blood ui", title)
+        v.text("count", "Count: ${s.count}   Ticks: ${s.ticks}", muted)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("dec", "−", .Dec)
+            v.button("inc", "+", .Inc)
+            v.button("toggle", mode, .Toggle)
+        }
+        v.col("track", ui.Box { w: .Fixed(BAR_MAX), h: .Fixed(6.0), style: track }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(bar_w), h: .Fill, style: fill })
+        }
+        if s.virtual {
+            let at = s.list.shown()
+            v.list("vlist", ui.Box { h: .Fill, style: list_bg }, at) { mut v =>
+                for i in at.first..at.end { v.item(i, row_label(i), ui.Font.body()) }
+            }
+            // Lists do not scroll on their own: hand the wheel to State.list.
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, precise, .. } => .Send(.Scroll(if precise { dy } else { dy * WHEEL_STEP }))
+                    _ => .Pass
+                }
+            }
+        } else {
+            v.scroll("list", ui.Box { h: .Fill, gap: 2.0, style: list_bg }) { mut v =>
+                for i in 0..ROWS {
+                    v.text("r${i}", row_label(i), ui.StyleId.none())
+                }
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Inc => s.count += 1
+        .Dec => s.count -= 1
+        .Toggle => {
+            s.animating = !s.animating
+            if s.animating { cmds.after(std.time.nanos(TICK_NS), .Tick) }
+        }
+        .Scroll(dy) => { let _ = s.list.scroll_by(dy) }
+        .Tick => {
+            // A Tick already in flight when Stop was pressed is dropped here.
+            if s.animating {
+                s.ticks += 1
+                cmds.after(std.time.nanos(TICK_NS), .Tick)
+            }
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let animate = args.contains("--animate")
+    let virtual = args.contains("--virtual")
+    let title = if virtual { "UI bench — Blood (virtual)" } else { "UI bench — Blood" }
+    provide { ui.WindowHost } {
+        // Same as ui.run, but opened by hand so --animate can send a first Toggle.
+        let sh = ui.Window.open(WIN_W, WIN_H, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let scene = ui.Scene.new<Msg>(WIN_W, WIN_H)
+        let state = State { virtual, list: new_list() }
+        if animate { ui.dispatch_with(mut scene, mut state, .Toggle, draw, on) }
+        sh.run_with(mut scene, mut state, 16u64, draw, on)
+        0u8
+    }
+}

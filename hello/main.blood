@@ -1,0 +1,24 @@
+namespace hello
+
+pub fn greet() -> str {
+    "hello from hello\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(greet())?
+
+    let p = hello.shapes.Point.new(1, 2).moved(3, 4)
+    std.sys.Stdio.write_out("point: ${p.x}, ${p.y}\n")?
+
+    for s in [hello.shapes.Shape.Circle { r: 2 }, .Rect { w: 2, h: 5 }, .Square(3)] {
+        std.sys.Stdio.write_out("${hello.shapes.summary(s)}\n")?
+    }
+
+    provide { hello.shapes.Formal } {
+        std.sys.Stdio.write_out("${hello.shapes.welcome("Blood")}\n")?
+    }
+}
+
+test "greets" {
+    assert greet() == "hello from hello\n"
+}
