@@ -1,0 +1,65 @@
+namespace uringtcp.client
+
+// A small blocking TCP client over plain sockets (no io_uring), for tests and for trying the
+// server by hand. Everything fails with one error type, `IoError`, so a test can catch a whole
+// conversation with `try { .. }`. A connection closed in the middle of a read fails `EPROTO`.
+
+pub linear struct Client {
+    fd: std.os.Fd,
+    buf: std.bytes.Bytes,
+}
+
+pub fn Client.dial(addr: std.sys.SocketAddr) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    Client { fd: move fd, buf: std.bytes.Bytes.new() }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Client.send(c: Client, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(c.fd, bytes)?
+}
+
+/// Sends `text` and a `\n`.
+pub fn Client.send_line(c: Client, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    b.push_str(text)
+    b.push_byte(10u8)
+    std.sys.Net.send(c.fd, b)?
+}
+
+/// Reads up to the next `\n` and returns the line without it.
+pub fn Client.read_line(mut c: Client) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let d = c.buf.view_of()
+        let nl = std.bytes.find(d, 0u64, d.len(), "\n")
+        if nl < d.len() {
+            let line = std.text.from_utf8_lossy(d[0u64..nl])
+            c.buf.consume(nl + 1u64)
+            return line
+        }
+        c.fill()?
+    }
+}
+
+/// Reads exactly `n` bytes.
+pub fn Client.read_n(mut c: Client, n: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    while c.buf.len() < n { c.fill()? }
+    let out = c.buf.view_of()[0u64..n].to_vec()
+    c.buf.consume(n)
+    out
+}
+
+/// Whether the server has closed the connection (nothing buffered, and the next read is EOF).
+pub fn Client.at_eof(mut c: Client) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if !c.buf.is_empty() { return false }
+    std.sys.Net.recv_upto(c.fd, mut c.buf, 65536u64)? == 0u64
+}
+
+priv fn Client.fill(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.recv_upto(c.fd, mut c.buf, 65536u64)?
+    if n == 0u64 { fail std.sys.io_of(std.os.EPROTO, "connection closed early") }
+}

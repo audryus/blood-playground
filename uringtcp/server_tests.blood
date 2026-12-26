@@ -1,0 +1,181 @@
+namespace uringtcp
+
+// Like Go's httptest: start a real io_uring chat server on a free loopback port, connect
+// clients, chat, stop it, then check what everyone heard. The client work sits in `try { .. }`
+// so a failure still reaches `ts.stop()` and `t.join()`: the server task must end before the
+// scope can.
+
+/// The id in a "welcome #N" line.
+priv fn id_of(welcome: str) -> str {
+    let at = welcome.find("#") ?? 0u64
+    welcome[at + 1u64..welcome.len()].clone()
+}
+
+priv fn letters(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { b.push_byte(97u8 + (i % 26u64).to_u8()) }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn close_clients(move cs: Vec<client.Client>) needs { std.sys.Net } {
+    Vec.drain_with(move cs) { move c => client.Client.close(move c) }
+}
+
+test "two clients chat, and the server talks first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ts = tcptest.Server.start()?
+        defer tcptest.Server.close(move ts)
+        let r = scope {
+            let t = fork { ts.run()? }
+            let r = try {
+                let a = client.Client.dial(ts.addr)?
+                defer client.Client.close(move a)
+                let ida = id_of(a.read_line()?)
+                let b = client.Client.dial(ts.addr)?
+                defer client.Client.close(move b)
+                let idb = id_of(b.read_line()?)
+                let seen: Vec<str> = []
+                seen.push(a.read_line()?)          // nobody asked: b joined
+                a.send_line("hi b")?
+                seen.push(b.read_line()?)
+                b.send_line("hi a")?
+                seen.push(a.read_line()?)
+                b.send_line("/quit")?
+                seen.push(b.read_line()?)
+                let b_closed = b.at_eof()?
+                seen.push(a.read_line()?)          // nobody asked: b left
+                (ida, idb, seen, b_closed)
+            }
+            ts.stop()
+            t.join()?
+            r
+        }
+        let (ida, idb, seen, b_closed) = r?
+        assert ida != idb
+        assert seen[0u64] == "* #$idb joined"
+        assert seen[1u64] == "#$ida: hi b"
+        assert seen[2u64] == "#$idb: hi a"
+        assert seen[3u64] == "bye"
+        assert b_closed
+        assert seen[4u64] == "* #$idb left"
+    }
+}
+
+test "half a line waits for its end, and CRLF works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ts = tcptest.Server.start()?
+        defer tcptest.Server.close(move ts)
+        let r = scope {
+            let t = fork { ts.run()? }
+            let r = try {
+                let a = client.Client.dial(ts.addr)?
+                defer client.Client.close(move a)
+                let ida = id_of(a.read_line()?)
+                let b = client.Client.dial(ts.addr)?
+                defer client.Client.close(move b)
+                let _ = b.read_line()?
+                let _ = a.read_line()?                // b joined
+                a.send(std.bytes.of_str("hel"))?
+                a.send(std.bytes.of_str("lo\r\n"))?
+                (ida, b.read_line()?)
+            }
+            ts.stop()
+            t.join()?
+            r
+        }
+        let (ida, line) = r?
+        assert line == "#$ida: hello"
+    }
+}
+
+test "a 32 KiB line and 2000 lines in a row arrive whole and in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ts = tcptest.Server.start()?
+        defer tcptest.Server.close(move ts)
+        let r = scope {
+            let t = fork { ts.run()? }
+            let r = try {
+                let a = client.Client.dial(ts.addr)?
+                defer client.Client.close(move a)
+                let ida = id_of(a.read_line()?)
+                let b = client.Client.dial(ts.addr)?
+                defer client.Client.close(move b)
+                let _ = b.read_line()?
+                let _ = a.read_line()?
+                let big = letters(32768u64)
+                a.send_line(big)?
+                let ok: u64 = 0u64
+                if b.read_line()? == "#$ida: $big" { ok += 1u64 }
+                // one big write of many lines: the server's sends to b get batched in `pending`
+                let many = std.bytes.Bytes.new()
+                for i in 0u64..2000u64 {
+                    many.push_str("line ")
+                    many.push_u64(i)
+                    many.push_byte(10u8)
+                }
+                a.send(many)?
+                for i in 0u64..2000u64 {
+                    if b.read_line()? == "#$ida: line $i" { ok += 1u64 }
+                }
+                ok
+            }
+            ts.stop()
+            t.join()?
+            r
+        }
+        assert r? == 2001u64
+    }
+}
+
+test "a line longer than max_in closes the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ts = tcptest.Server.start_with(Config { max_in: 1024u64 })?
+        defer tcptest.Server.close(move ts)
+        let r = scope {
+            let t = fork { ts.run()? }
+            let r = try {
+                let c = client.Client.dial(ts.addr)?
+                defer client.Client.close(move c)
+                let _ = c.read_line()?
+                c.send(std.bytes.of_str(letters(4096u64)))?      // no newline
+                c.at_eof()?
+            }
+            ts.stop()
+            t.join()?
+            r
+        }
+        assert r?
+    }
+}
+
+test "8 clients: each hears every other's line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ts = tcptest.Server.start()?
+        defer tcptest.Server.close(move ts)
+        let r = scope {
+            let t = fork { ts.run()? }
+            let r = try {
+                let cs: Vec<client.Client> = Vec.new_linear()
+                defer close_clients(move cs)
+                for i in 0u64..8u64 {
+                    cs.push_linear(client.Client.dial(ts.addr)?)
+                    let _ = cs[i].read_line()?                     // welcome
+                    // everyone already in hears the join
+                    for j in 0u64..i { let _ = cs[j].read_line()? }
+                }
+                for i in 0u64..8u64 { cs[i].send_line("from $i")? }
+                let heard: u64 = 0u64
+                for i in 0u64..8u64 {
+                    for _ in 0u64..7u64 {
+                        if cs[i].read_line()?.contains(": from ") { heard += 1u64 }
+                    }
+                }
+                heard
+            }
+            ts.stop()
+            t.join()?
+            r
+        }
+        assert r? == 56u64
+    }
+}

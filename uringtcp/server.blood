@@ -1,0 +1,380 @@
+namespace uringtcp
+
+// A two-way TCP server on Linux io_uring: a line-based chat room. The server sends when it
+// has something to say, not only as an answer: a client's line goes to every other client as
+// `#ID: line`, joins and leaves are announced, and `/quit` says bye and closes.
+//
+// Same ring as `../iouring` (accept, multishot RECV into provided buffers, SEND, stop through
+// an eventfd). Each connection has at most one SEND in flight; anything queued meanwhile is
+// appended to `pending` and goes out in one SEND when the current one completes, so many small
+// messages become few sends. A client that doesn't read is closed once `pending` passes
+// `max_pending`, so it can't make the server's memory grow forever.
+//
+// A client's id is the server's slot number for it: unique among open connections, reused
+// after one closes.
+
+@derive(Copy)
+pub struct Config {
+    pub addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+    pub backlog: i32 = 1024,
+    /// Bytes of an unfinished line allowed per connection (a longer line closes it).
+    pub max_in: u64 = 65536u64,
+    /// Bytes queued for a slow reader before it is closed.
+    pub max_pending: u64 = 4194304u64,
+}
+
+/// A bound listener. Move it into `serve`.
+pub linear struct Server {
+    listener: std.os.Fd,
+    port: u16,
+    cfg: Config,
+}
+
+/// Thread-safe handle that ends a running `serve`. Close it after `serve` has returned.
+pub struct Stop {
+    wake: std.sys.UringWake,
+}
+
+/// Binds `cfg.addr` (port 0 picks a free one).
+pub fn Server.listen(cfg: Config) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(cfg.addr, std.sys.ListenOptions { backlog: cfg.backlog, reuse_port: false })?
+    let port = try { std.sys.Net.local_port(fd)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Server { listener: move fd, port, cfg }
+}
+
+/// A [[Stop]] for this server. Fails `ENOSYS` where io_uring is not available.
+pub fn Server.stopper(s: Server) -> Stop needs { std.sys.Net } fails { std.sys.IoError } {
+    let wake: Option<std.sys.UringWake> = match std.sys.Net.native_fd(s.listener) {
+        .Some(n) => std.sys.UringWake.open(n),
+        .None => .None,
+    }
+    let .Some(w) = wake else { fail std.sys.io_of(std.os.ENOSYS, "io_uring") }
+    Stop { wake: move w }
+}
+
+pub fn Server.addr(s: Server) -> std.sys.SocketAddr {
+    match s.cfg.addr {
+        .V4 { ip, .. } => .V4 { ip, port: s.port },
+        .V6 { ip, scope_id, .. } => .V6 { ip, port: s.port, scope_id },
+    }
+}
+
+/// Closes a server that never ran.
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Asks the `serve` using this handle to return. Safe to call more than once.
+pub fn Stop.signal(s: Stop) { s.wake.signal() }
+
+pub fn Stop.close(move s: Stop) {
+    let Stop { wake } = move s
+    std.sys.UringWake.close(move wake)
+}
+
+// user_data = kind << 32 | connection slot
+priv const KIND_ACCEPT: u64 = 1u64
+priv const KIND_RECV: u64 = 2u64
+priv const KIND_SEND: u64 = 3u64
+priv const KIND_WAKE: u64 = 4u64
+priv const SLOT_MASK: u64 = 0xffff_ffffu64
+// IORING_CQE_BUFFER_SHIFT: the provided buffer id sits in the top 16 bits of `flags`
+priv const BUFFER_SHIFT: u32 = 16u32
+
+priv fn ud(kind: u64, slot: u64) -> u64 { (kind << 32u64) | slot }
+
+priv struct Conn {
+    raw: i32,
+    live: bool,
+    inbuf: std.bytes.Bytes,
+    pending: std.bytes.Bytes,
+    recv_armed: bool,
+    sending: bool,
+    sent: u64,
+    closing: bool,
+    close_after_send: bool,
+}
+
+priv fn Conn.open(raw: i32) -> Conn {
+    Conn {
+        raw,
+        live: true,
+        inbuf: std.bytes.Bytes.new(),
+        pending: std.bytes.Bytes.new(),
+        recv_armed: false,
+        sending: false,
+        sent: 0u64,
+        closing: false,
+        close_after_send: false,
+    }
+}
+
+/// Everything one ring owns besides the ring itself.
+priv struct State {
+    cfg: Config,
+    conns: Vec<Conn>,
+    free: Vec<u64>,
+    // connections that started closing and haven't been announced as left yet
+    left: Vec<u64>,
+    // connections that are closing and whose fd is still open
+    closing: Vec<u64>,
+}
+
+/// Runs the ring on this thread until `stop` is signalled, then closes every connection and
+/// the listener.
+pub fn Server.serve(move s: Server, stop: Stop) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer Server.close(move s)
+    let .Some(native) = std.sys.Net.native_fd(s.listener) else { fail std.sys.io_of(std.os.ENOSYS, "io_uring") }
+    let .Some(ring) = std.sys.Uring.open(native) else { fail std.sys.io_of(std.os.ENOSYS, "io_uring") }
+    let st = State { cfg: s.cfg, conns: [], free: [], left: [], closing: [] }
+    defer close_all(st.conns)
+    defer std.sys.Uring.close(move ring)
+
+    if !ring.push_poll_wake(stop.wake, ud(KIND_WAKE, 0u64)) || !ring.push_accept(native, ud(KIND_ACCEPT, 0u64)) {
+        fail std.sys.io_of(std.os.EBUSY, "io_uring")
+    }
+    let running = true
+    while running {
+        let rc = ring.submit_and_wait(1u32)
+        if rc < 0 && rc != -std.os.EINTR {
+            fail std.sys.io_of(-rc, "io_uring_enter")
+        }
+        while running {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            let kind = cqe.user_data >> 32u64
+            let slot = cqe.user_data & SLOT_MASK
+            if kind == KIND_WAKE {
+                running = false
+            } else if kind == KIND_ACCEPT {
+                if cqe.res >= 0 {
+                    let at = take_slot(mut st, cqe.res)
+                    if arm_recv(mut ring, mut st.conns[at], at) {
+                        queue(mut ring, mut st, at, std.bytes.of_str("welcome #$at\n"))
+                        others(mut ring, mut st, at, std.bytes.of_str("* #$at joined\n"))
+                    } else {
+                        begin_close(ring, mut st.conns[at], at, mut st.left)
+                    }
+                }
+                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 && cqe.res != -std.os.ECANCELED {
+                    let _ = ring.push_accept(native, ud(KIND_ACCEPT, 0u64))
+                }
+            } else if kind == KIND_RECV {
+                on_recv(mut ring, mut st, slot, cqe)
+            } else if kind == KIND_SEND {
+                let buf = ring.take_send_buf()
+                on_sent(mut ring, mut st, slot, cqe, move buf)
+            }
+            announce_left(mut ring, mut st)
+            if st.closing.len() > 0u64 { finish_all(mut st) }
+        }
+    }
+}
+
+priv fn on_recv(mut ring: std.sys.Uring, mut st: State, slot: u64, cqe: std.sys.UringCqe) needs { std.sys.Net } {
+    let more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+    if !more { st.conns[slot].recv_armed = false }
+    if cqe.res > 0 {
+        if (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+            let bid = (cqe.flags >> BUFFER_SHIFT).to_u16()
+            ring.copy_buf_into(bid, cqe.res.to_u32(), mut st.conns[slot].inbuf)
+            ring.recycle_buf(bid)
+        }
+        if !more && !st.conns[slot].closing && !arm_recv(mut ring, mut st.conns[slot], slot) {
+            begin_close(ring, mut st.conns[slot], slot, mut st.left)
+        }
+        feed(mut ring, mut st, slot)
+    } else if cqe.res == -std.os.ENOBUFS {
+        // every provided buffer is in use: ask again once some come back
+        if !more && !st.conns[slot].closing && !arm_recv(mut ring, mut st.conns[slot], slot) {
+            begin_close(ring, mut st.conns[slot], slot, mut st.left)
+        }
+    } else {
+        // 0 is EOF; anything else is an error. Send what is queued, then close.
+        close_soon(ring, mut st.conns[slot], slot, mut st.left)
+    }
+}
+
+/// Handles every whole line received; half a line waits in `inbuf` for its `\n`.
+priv fn feed(mut ring: std.sys.Uring, mut st: State, slot: u64) needs { std.sys.Net } {
+    if st.conns[slot].closing || st.conns[slot].close_after_send { return }
+    let lines: Vec<str> = []
+    let used = each_line(st.conns[slot].inbuf.view_of()) { l => lines.push(std.text.from_utf8_lossy(l)) }
+    st.conns[slot].inbuf.consume(used)
+    for line in lines {
+        if line == "/quit" {
+            queue(mut ring, mut st, slot, std.bytes.of_str("bye\n"))
+            close_soon(ring, mut st.conns[slot], slot, mut st.left)
+            return
+        }
+        others(mut ring, mut st, slot, std.bytes.of_str("#$slot: $line\n"))
+    }
+    if st.conns[slot].inbuf.len() > st.cfg.max_in {
+        // a line that never ends
+        begin_close(ring, mut st.conns[slot], slot, mut st.left)
+    }
+}
+
+/// Calls `f` with every whole line in `d` (without `\n`, or a `\r` before it) and returns how
+/// many bytes those lines used.
+priv fn each_line(d: [u8], f: [u8] -> ()) -> u64 {
+    let start: u64 = 0u64
+    for i in 0u64..d.len() {
+        if d[i] == 10u8 {
+            let end = if i > start && d[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            f(d[start..end])
+            start = i + 1u64
+        }
+    }
+    start
+}
+
+/// Queues bytes for every open connection except `slot`.
+priv fn others(mut ring: std.sys.Uring, mut st: State, slot: u64, bytes: [u8]) needs { std.sys.Net } {
+    for i in 0u64..st.conns.len() {
+        if i != slot { queue(mut ring, mut st, i, bytes) }
+    }
+}
+
+/// Queues bytes for one connection and starts a SEND if none is in flight.
+priv fn queue(mut ring: std.sys.Uring, mut st: State, slot: u64, bytes: [u8]) needs { std.sys.Net } {
+    let c = st.conns[slot]
+    if !c.live || c.closing || c.close_after_send { return }
+    st.conns[slot].pending.push_bytes(bytes)
+    if st.conns[slot].pending.len() > st.cfg.max_pending {
+        // it isn't reading: drop it instead of buffering forever
+        st.conns[slot].pending.clear()
+        begin_close(ring, mut st.conns[slot], slot, mut st.left)
+        return
+    }
+    kick(mut ring, mut st.conns[slot], slot, mut st.left)
+}
+
+/// Sends what is pending, unless a SEND is already in flight.
+priv fn kick(mut ring: std.sys.Uring, mut c: Conn, slot: u64, mut left: Vec<u64>) needs { std.sys.Net } {
+    if c.sending || c.closing || c.pending.is_empty() { return }
+    let out = std.mem.replace(mut c.pending, std.bytes.Bytes.new())
+    c.sent = 0u64
+    if !push_send(mut ring, mut c, slot, move out, 0u64) { begin_close(ring, mut c, slot, mut left) }
+}
+
+priv fn on_sent(mut ring: std.sys.Uring, mut st: State, slot: u64, cqe: std.sys.UringCqe, move buf: std.bytes.Bytes) needs { std.sys.Net } {
+    st.conns[slot].sending = false
+    if cqe.res < 0 {
+        begin_close(ring, mut st.conns[slot], slot, mut st.left)
+        return
+    }
+    let next = st.conns[slot].sent + cqe.res.to_u64()
+    if next < buf.len() {
+        // short send: the rest of the same buffer
+        st.conns[slot].sent = next
+        if !push_send(mut ring, mut st.conns[slot], slot, move buf, next) {
+            begin_close(ring, mut st.conns[slot], slot, mut st.left)
+        }
+        return
+    }
+    st.conns[slot].sent = 0u64
+    if !st.conns[slot].pending.is_empty() {
+        kick(mut ring, mut st.conns[slot], slot, mut st.left)
+    } else if st.conns[slot].close_after_send {
+        begin_close(ring, mut st.conns[slot], slot, mut st.left)
+    }
+}
+
+/// Close once everything queued has gone out.
+priv fn close_soon(ring: std.sys.Uring, mut c: Conn, slot: u64, mut left: Vec<u64>) needs { std.sys.Net } {
+    c.close_after_send = true
+    if !c.sending { begin_close(ring, mut c, slot, mut left) }
+}
+
+/// Tells everyone about connections that started closing. Done from the main loop, not inside
+/// `begin_close`, so a broadcast that closes another (slow) connection doesn't recurse.
+priv fn announce_left(mut ring: std.sys.Uring, mut st: State) needs { std.sys.Net } {
+    while st.left.len() > 0u64 {
+        let id = st.left.pop() ?? 0u64
+        st.closing.push(id)
+        others(mut ring, mut st, id, std.bytes.of_str("* #$id left\n"))
+    }
+}
+
+priv fn arm_recv(mut ring: std.sys.Uring, mut c: Conn, slot: u64) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(c.raw)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(n) => ring.push_recv_mshot(n, ud(KIND_RECV, slot)),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    if ok { c.recv_armed = true }
+    ok
+}
+
+priv fn push_send(mut ring: std.sys.Uring, mut c: Conn, slot: u64, move out: std.bytes.Bytes, from: u64) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(c.raw)
+    let ok = match std.sys.Net.native_fd(f) {
+        .Some(n) => match ring.push_send(n, move out, from, ud(KIND_SEND, slot)) {
+            .Queued => {
+                c.sending = true
+                true
+            },
+            .Empty { .. } => true,
+            .Full { .. } => false,
+        },
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+/// Shuts the socket down so its multishot RECV ends; the fd closes in `finish_all` once no
+/// operation on it is left in the ring.
+priv fn begin_close(ring: std.sys.Uring, mut c: Conn, slot: u64, mut left: Vec<u64>) needs { std.sys.Net } {
+    if c.closing { return }
+    c.closing = true
+    left.push(slot)
+    let f = std.os.from_raw(c.raw)
+    match std.sys.Net.native_fd(f) {
+        .Some(n) => ring.shutdown_rdwr(n),
+        .None => (),
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Closes the fds of closing connections that have nothing left in the ring.
+priv fn finish_all(mut st: State) needs { std.sys.Net } {
+    let still: Vec<u64> = []
+    for i in st.closing {
+        let c = st.conns[i]
+        if c.recv_armed || c.sending {
+            still.push(i)
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(c.raw))
+            st.conns[i] = Conn.open(-1)
+            st.conns[i].live = false
+            st.free.push(i)
+        }
+    }
+    st.closing = still
+}
+
+priv fn take_slot(mut st: State, raw: i32) -> u64 {
+    if st.free.len() > 0u64 {
+        let at = st.free.pop() ?? 0u64
+        st.conns[at] = Conn.open(raw)
+        at
+    } else {
+        st.conns.push(Conn.open(raw))
+        st.conns.len() - 1u64
+    }
+}
+
+priv fn close_all(conns: Vec<Conn>) needs { std.sys.Net } {
+    for c in conns {
+        if c.live { std.sys.Net.close_quiet(std.os.from_raw(c.raw)) }
+    }
+}

@@ -1,0 +1,21 @@
+namespace uringtcp
+
+// Demo: `blood run uringtcp.main -- [PORT]` runs the chat server on 127.0.0.1:PORT (default
+// 9090). Or `make run`. Then, in two or more terminals: `socat - TCP:localhost:9090`.
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port: u64 = if args.len() > 0u64 { std.num.parse_u64(args[0u64]) ?? 9090u64 } else { 9090u64 }
+        let s = Server.listen(Config { addr: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() } })?
+        let stop = try { s.stopper()? } catch {
+            e => {
+                Server.close(move s)
+                fail e
+            },
+        }
+        defer Stop.close(move stop)
+        std.sys.Stdio.eprintln("chat on 127.0.0.1:${s.addr().port()}")
+        Server.serve(move s, stop)?
+    }
+}

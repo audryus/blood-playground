@@ -1,0 +1,67 @@
+namespace uringtcp.tcptest
+
+// Go's httptest.NewServer, for plain TCP: a real io_uring chat server on a free loopback port.
+//
+//     provide { std.sys.Host, std.tasks.PoolTasks } {
+//         let ts = uringtcp.tcptest.Server.start()?
+//         defer uringtcp.tcptest.Server.close(move ts)
+//         let r = scope {
+//             let t = fork { ts.run()? }               // the ring runs on a pool thread
+//             let r = try {
+//                 let a = uringtcp.client.Client.dial(ts.addr)?
+//                 defer uringtcp.client.Client.close(move a)
+//                 a.read_line()?                            // "welcome #0"
+//             }
+//             ts.stop()
+//             t.join()?
+//             r
+//         }
+//     }
+//
+// `fork` can't move a linear `Server`, so it reaches the worker through a one-slot channel.
+
+pub struct Server {
+    pub addr: std.sys.SocketAddr,
+    handoff: std.sync.Channel<uringtcp.Server>,
+    stop: uringtcp.Stop,
+}
+
+pub fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    Server.start_with(uringtcp.Config {})?
+}
+
+pub fn Server.start_with(cfg: uringtcp.Config) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let srv = uringtcp.Server.listen(cfg)?
+    let stop = try { srv.stopper()? } catch {
+        e => {
+            uringtcp.Server.close(move srv)
+            fail e
+        },
+    }
+    let addr = srv.addr()
+    let handoff: std.sync.Channel<uringtcp.Server> = std.sync.Channel.new(1u64)
+    match handoff.try_send(move srv) {
+        .Ok { .. } => (),
+        .Err { error } => match error {
+            .Full { item } | .Closed { item } => uringtcp.Server.close(move item),
+        },
+    }
+    Server { addr, handoff, stop: move stop }
+}
+
+/// Serves until `stop`. Call it once, inside `fork`.
+pub fn Server.run(ts: Server) needs { std.sys.Net } fails { std.sys.IoError } {
+    let srv = try { ts.handoff.recv()? } catch {
+        std.sync.ChannelClosed { .. } => fail std.sys.io_of(std.os.EBADF, "tcptest: run called twice"),
+    }
+    uringtcp.Server.serve(move srv, ts.stop)?
+}
+
+pub fn Server.stop(ts: Server) { ts.stop.signal() }
+
+/// Releases the handle. Call after the task running `run` has been joined.
+pub fn Server.close(move ts: Server) needs { std.sys.Net } {
+    let Server { handoff, stop, .. } = move ts
+    stop.close()
+    std.sync.Channel.close_drain(move handoff) { move s => uringtcp.Server.close(move s) }
+}

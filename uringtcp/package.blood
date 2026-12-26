@@ -1,0 +1,5 @@
+Package {
+    name: "uringtcp"
+    version: "0.1.0"
+    entry: "uringtcp.main"
+}
