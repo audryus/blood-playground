@@ -1,0 +1,153 @@
+namespace todo
+
+// A small to-do list in the terminal.
+// Keys: up/down or j/k move, space toggles, d deletes, c clears done, q quits.
+
+pub struct Task {
+    pub title: str
+    pub done: bool
+}
+
+pub struct State {
+    pub tasks: Vec<Task>
+    pub cursor: u64
+}
+
+// No widget sends messages: every key goes to `on_key`.
+@derive(Copy)
+enum Msg { Nothing }
+
+pub fn starter() -> State {
+    let tasks: Vec<Task> = []
+    tasks.push(Task { title: "Install Blood", done: true })
+    tasks.push(Task { title: "Put blood on the PATH in fish", done: true })
+    tasks.push(Task { title: "Link the Blood skill for every agent", done: true })
+    tasks.push(Task { title: "Write a terminal UI", done: false })
+    tasks.push(Task { title: "Build an HTTP server", done: false })
+    State { tasks: move tasks, cursor: 3 }
+}
+
+// ---- State changes (pure, tested below) ----
+
+pub fn move_up(mut s: State) {
+    if s.cursor > 0 { s.cursor -= 1 }
+}
+
+pub fn move_down(mut s: State) {
+    if s.cursor + 1 < s.tasks.len() { s.cursor += 1 }
+}
+
+pub fn toggle(mut s: State) {
+    if s.cursor < s.tasks.len() {
+        s.tasks[s.cursor].done = !s.tasks[s.cursor].done
+    }
+}
+
+// Keeps the cursor on a real row after the list shrinks.
+fn fix_cursor(mut s: State) {
+    if s.tasks.is_empty() {
+        s.cursor = 0
+    } else if s.cursor >= s.tasks.len() {
+        s.cursor = s.tasks.len() - 1
+    }
+}
+
+pub fn delete(mut s: State) {
+    if s.cursor >= s.tasks.len() { return }
+    let kept: Vec<Task> = []
+    for i in 0..s.tasks.len() {
+        if i != s.cursor { kept.push(s.tasks[i].clone()) }
+    }
+    s.tasks = move kept
+    fix_cursor(mut s)
+}
+
+pub fn clear_done(mut s: State) {
+    let kept: Vec<Task> = []
+    for t in s.tasks {
+        if !t.done { kept.push(t.clone()) }
+    }
+    s.tasks = move kept
+    fix_cursor(mut s)
+}
+
+pub fn done_count(s: State) -> u64 {
+    let n: u64 = 0
+    for t in s.tasks {
+        if t.done { n += 1 }
+    }
+    n
+}
+
+pub fn row_text(t: Task) -> str {
+    let mark = if t.done { "[x]" } else { "[ ]" }
+    "$mark ${t.title}"
+}
+
+// ---- Screen ----
+
+fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("To-do  (${done_count(s)}/${s.tasks.len()} done)", .{ bold: true })
+        v.text("", .{})
+        if s.tasks.is_empty() {
+            v.text("Nothing left. Nice!", .{ italic: true })
+        }
+        for i in 0..s.tasks.len() {
+            let t = s.tasks[i]
+            let here = i == s.cursor
+            let line = if here { "> ${row_text(t)}" } else { "  ${row_text(t)}" }
+            v.text_untrusted(line, .{ reverse: here, dim: t.done && !here })
+        }
+        v.text("", .{})
+        v.text("up/down j/k move · space toggle · d delete · c clear done · q quit", .{ dim: true })
+    }
+}
+
+fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Nothing => .None
+    }
+}
+
+fn pressed(ev: terminal.Event, code: u32) -> bool {
+    tui.matches_chord(tui.chord(code, 0), ev)
+}
+
+fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if pressed(ev, 'q') || pressed(ev, terminal.KEY_ESCAPE) { return .Quit }
+    if pressed(ev, terminal.KEY_UP) || pressed(ev, 'k') {
+        move_up(mut s)
+    } else if pressed(ev, terminal.KEY_DOWN) || pressed(ev, 'j') {
+        move_down(mut s)
+    } else if pressed(ev, ' ') || pressed(ev, terminal.KEY_ENTER) {
+        toggle(mut s)
+    } else if pressed(ev, 'd') || pressed(ev, terminal.KEY_DELETE) {
+        delete(mut s)
+    } else if pressed(ev, 'c') {
+        clear_done(mut s)
+    } else {
+        return .None
+    }
+    .Redraw
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let config = tui.RunConfig { title: "todo" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+
+        let state = starter()
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update(mut s, msg) },
+            { mut s, ev, _ => on_key(mut s, ev) },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}

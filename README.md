@@ -13,6 +13,7 @@ its own project. Nothing here is production code.
 | [`browser-bench/`](browser-bench) | Blood Browser (headless, written in Blood) against headless Zen, taking screenshots of real pages | Faster and lighter on every page tried (e.g. 22 vs 152 MiB on example.com) |
 | [`iouring/`](iouring) | An HTTP/1.1 server on Linux **io_uring**, with Go-style `httptest` tests and a benchmark against Go `net/http` | One ring per thread: 696k req/s vs Go's 349k on the same 6 CPUs |
 | [`uringtcp/`](uringtcp) | A **two-way** TCP chat server on the same io_uring design: the server sends whenever it has something to say | Joins, leaves and messages are pushed to every client |
+| [`todo-tui/`](todo-tui) | A small to-do list in the terminal, with Blood's `tui` package | Keyboard only; tested headless with `tui.TestApp` |
 
 The numbers come from one machine (Ryzen 5 8500G, RX 9070 XT, Linux 7.3, Hyprland), on
 2026-12-25. The benchmark READMEs give the method and the full tables, and `ui-bench`,
@@ -37,8 +38,8 @@ blood test         # run its tests
 blood check        # type-check without running
 ```
 
-`iouring/` and `uringtcp/` also have a Makefile (`make run`, `make test`, `make build`), and
-both need Linux with io_uring allowed (some containers and seccomp profiles block it).
+`iouring/`, `uringtcp/` and `todo-tui/` also have a Makefile (`make run`, `make test`, `make build`).
+The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood
 Browser and Zen. See their READMEs.
 
