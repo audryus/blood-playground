@@ -1,0 +1,156 @@
+namespace iouring
+
+// HTTP/1.x messages and the request parser the server runs on bytes from the ring.
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// One request, read whole (head and body).
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub version: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+/// The value of header `name` (case-insensitive), if the request has it.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers {
+        if eq_ignore_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// What a handler returns. The server adds `Content-Length` and `Connection`.
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response {
+        status,
+        headers: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }],
+        body: std.bytes.of_str(body),
+    }
+}
+
+pub fn Response.bytes(status: u16, body: [u8]) -> Response {
+    Response { status, headers: [], body: to_vec(body) }
+}
+
+/// Result of [[parse_request]] on the bytes received so far.
+pub enum Parsed {
+    /// Not a whole request yet: wait for more bytes.
+    Incomplete,
+    /// Not valid HTTP: answer `status` and close.
+    Bad { status: u16 },
+    /// A whole request, taking the first `used` bytes.
+    Done { req: Request, used: u64, keep_alive: bool },
+}
+
+/// Parses one request from the front of `d`. Heads over `max_head` bytes get 431 and bodies
+/// over `max_body` get 413. Chunked request bodies are not supported (501).
+pub fn parse_request(d: [u8], max_head: u64, max_body: u64) -> Parsed {
+    let end = std.bytes.find(d, 0u64, d.len(), "\r\n\r\n")
+    if end == d.len() {
+        if d.len() > max_head { return .Bad { status: 431u16 } }
+        return .Incomplete
+    }
+    if end > max_head { return .Bad { status: 431u16 } }
+    let head = try { std.text.from_utf8_slice(d[0u64..end])? } catch { std.Malformed { .. } => return .Bad { status: 400u16 } }
+    let lines = head.split("\r\n")
+    let first = lines[0u64].split(" ")
+    if first.len() != 3u64 { return .Bad { status: 400u16 } }
+    let version = first[2u64].clone()
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { return .Bad { status: 505u16 } }
+
+    let headers: Vec<Header> = []
+    let body_len: u64 = 0u64
+    let keep_alive = version == "HTTP/1.1"
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let colon = try { line.find(":")? } catch { NotFound { .. } => return .Bad { status: 400u16 } }
+        let name = line[0u64..colon].trim()
+        let value = line[colon + 1u64..line.len()].trim()
+        if name.is_empty() { return .Bad { status: 400u16 } }
+        if eq_ignore_case(name, "Content-Length") {
+            body_len = try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Bad { status: 400u16 } }
+        } else if eq_ignore_case(name, "Transfer-Encoding") {
+            return .Bad { status: 501u16 }
+        } else if eq_ignore_case(name, "Connection") {
+            if eq_ignore_case(value, "close") { keep_alive = false }
+            if eq_ignore_case(value, "keep-alive") { keep_alive = true }
+        }
+        headers.push(Header { name, value })
+    }
+    if body_len > max_body { return .Bad { status: 413u16 } }
+    let start = end + 4u64
+    if d.len() - start < body_len { return .Incomplete }
+    let req = Request {
+        method: first[0u64].clone(),
+        path: first[1u64].clone(),
+        version,
+        headers,
+        body: to_vec(d[start..start + body_len]),
+    }
+    .Done { req, used: start + body_len, keep_alive }
+}
+
+/// Writes `r` onto `out` as an HTTP/1.1 response.
+pub fn encode_response(r: Response, keep_alive: bool, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason(r.status))
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(r.body.len())
+    out.push_str(if keep_alive { "\r\nConnection: keep-alive\r\n" } else { "\r\nConnection: close\r\n" })
+    for h in r.headers {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(r.body)
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        201u16 => "Created",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        413u16 => "Content Too Large",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        505u16 => "HTTP Version Not Supported",
+        _ => "Unknown",
+    }
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn to_vec(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    b.into_vec()
+}

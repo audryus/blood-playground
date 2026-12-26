@@ -1,0 +1,59 @@
+namespace iouring
+
+// The request parser on its own: no sockets.
+
+test "parses a GET" {
+    match parse_request("GET /a?b=1 HTTP/1.1\r\nHost: x\r\nX-Thing:  y \r\n\r\n", 1024u64, 1024u64) {
+        .Done { req, used, keep_alive } => {
+            assert req.method == "GET"
+            assert req.path == "/a?b=1"
+            assert req.header("host") == .Some("x")
+            assert req.header("x-thing") == .Some("y")
+            assert req.body.is_empty()
+            assert used == 46u64
+            assert keep_alive
+        },
+        _ => assert false,
+    }
+}
+
+test "waits for the rest of the head and the body" {
+    assert parse_request("GET / HTTP/1.1\r\nHost:", 1024u64, 1024u64) is .Incomplete
+    assert parse_request("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab", 1024u64, 1024u64) is .Incomplete
+}
+
+test "leaves the next pipelined request alone" {
+    let d = "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nokGET / HTTP/1.1\r\n\r\n"
+    match parse_request(d, 1024u64, 1024u64) {
+        .Done { req, used, .. } => {
+            assert req.body == std.bytes.of_str("ok")
+            assert d[used..d.len()] == "GET / HTTP/1.1\r\n\r\n"
+        },
+        _ => assert false,
+    }
+}
+
+test "connection rules" {
+    let close11 = parse_request("GET / HTTP/1.1\r\nConnection: close\r\n\r\n", 1024u64, 1024u64)
+    assert close11 is .Done { keep_alive: false, .. }
+    let plain10 = parse_request("GET / HTTP/1.0\r\n\r\n", 1024u64, 1024u64)
+    assert plain10 is .Done { keep_alive: false, .. }
+    let keep10 = parse_request("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", 1024u64, 1024u64)
+    assert keep10 is .Done { keep_alive: true, .. }
+}
+
+test "rejects what it cannot serve" {
+    assert parse_request("nonsense\r\n\r\n", 1024u64, 1024u64) is .Bad { status: 400u16 }
+    assert parse_request("GET / HTTP/2.0\r\n\r\n", 1024u64, 1024u64) is .Bad { status: 505u16 }
+    assert parse_request("GET / HTTP/1.1\r\nno colon\r\n\r\n", 1024u64, 1024u64) is .Bad { status: 400u16 }
+    assert parse_request("GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n", 1024u64, 1024u64) is .Bad { status: 400u16 }
+    assert parse_request("POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n", 1024u64, 10u64) is .Bad { status: 413u16 }
+    assert parse_request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 1024u64, 1024u64) is .Bad { status: 501u16 }
+    assert parse_request("GET / HTTP/1.1\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 16u64, 1024u64) is .Bad { status: 431u16 }
+}
+
+test "encodes a response" {
+    let out = std.bytes.Bytes.new()
+    encode_response(Response.text(200u16, "hi"), true, mut out)
+    assert out.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhi"
+}

@@ -1,0 +1,32 @@
+namespace iouring
+
+// Demo: `blood run` serves on 127.0.0.1:8080 (or the port given as the first argument).
+//     curl -i localhost:8080/hello
+//     curl -i -d 'hi there' localhost:8080/echo
+
+pub fn hello(req: Request) -> Response {
+    if req.path == "/hello" {
+        Response.text(200u16, "hello from io_uring, ${req.method} ${req.path}\n")
+    } else if req.path == "/echo" {
+        Response.bytes(200u16, req.body)
+    } else {
+        Response.text(404u16, "not found\n")
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port: u64 = if args.len() > 0u64 { std.num.parse_u64(args[0u64]) ?? 8080u64 } else { 8080u64 }
+        let srv = Server.listen(Config { addr: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() } })?
+        let stop = try { srv.stopper()? } catch {
+            e => {
+                Server.close(move srv)
+                fail e
+            },
+        }
+        defer stop.close()
+        std.sys.Stdio.eprintln("listening on http://127.0.0.1:${srv.port()}")
+        Server.serve(move srv, stop, hello)?
+    }
+}
