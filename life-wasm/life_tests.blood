@@ -1,0 +1,63 @@
+namespace life
+
+fn board(w: u64, h: u64, live: Vec<u64>) -> Vec<u8> {
+    let cells = Vec.filled(w * h, 0u8)
+    for i in live { cells[i] = 1 }
+    cells
+}
+
+test "a blinker flips between a row and a column" {
+    // 5x5, three in a row through the middle.
+    let cur = board(5, 5, [11, 12, 13])
+    let next = board(5, 5, [])
+    assert step(cur, mut next, 5, 5) == 3
+    assert next == board(5, 5, [7, 12, 17])
+    assert step(next, mut cur, 5, 5) == 3
+    assert cur == board(5, 5, [11, 12, 13])
+}
+
+test "a block never changes" {
+    let cur = board(4, 4, [5, 6, 9, 10])
+    let next = board(4, 4, [])
+    assert step(cur, mut next, 4, 4) == 4
+    assert next == cur
+}
+
+test "a lonely cell dies" {
+    let cur = board(3, 3, [4])
+    let next = board(3, 3, [])
+    assert step(cur, mut next, 3, 3) == 0
+}
+
+test "neighbours wrap around the edges" {
+    // Corner (0, 0) sees the opposite corner (3, 3) on a 4x4 board.
+    let cells = board(4, 4, [15])
+    assert neighbours(cells, 4, 4, 0, 0) == 1
+}
+
+test "a glider comes back to its shape after 4 steps, one cell further" {
+    // .X.. / ..X. / XXX. on an 8x8 board, then moved one right and one down.
+    let cur = board(8, 8, [1, 10, 16, 17, 18])
+    let next = board(8, 8, [])
+    for _ in 0..2 {
+        let _ = step(cur, mut next, 8, 8)
+        let _ = step(next, mut cur, 8, 8)
+    }
+    assert cur == board(8, 8, [10, 19, 25, 26, 27])
+}
+
+test "scatter is repeatable and near the percent asked" {
+    let a = Vec.filled(1000, 0u8)
+    let b = Vec.filled(1000, 0u8)
+    let n = scatter(mut a, 42, 30)
+    assert scatter(mut b, 42, 30) == n
+    assert a == b
+    assert n > 250 && n < 350
+    assert population(a) == n
+}
+
+test "the export refuses a board of the wrong size" {
+    let cur = board(3, 3, [4])
+    let next = board(3, 3, [])
+    assert life_step(cur, mut next, 4u32, 4u32) == 0
+}

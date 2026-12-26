@@ -1,0 +1,89 @@
+namespace life
+
+// The board is `w * h` bytes, row by row: 1 is alive, 0 is dead.
+// Its edges wrap around, so a glider leaving on the right comes back on the left.
+
+/// Counts the live neighbours of the cell at (x, y).
+pub fn neighbours(cells: [u8], w: u64, h: u64, x: u64, y: u64) -> u64 {
+    let n: u64 = 0
+    for dy in 0..3 {
+        for dx in 0..3 {
+            if dx != 1 || dy != 1 {
+                let nx = (x + w + dx - 1) % w
+                let ny = (y + h + dy - 1) % h
+                n += cells[ny * w + nx].to_u64()
+            }
+        }
+    }
+    n
+}
+
+/// Writes the next generation of `cur` into `next` and returns how many cells live.
+/// A live cell with 2 or 3 neighbours stays; a dead cell with exactly 3 is born.
+pub fn step(cur: [u8], mut next: [u8], w: u64, h: u64) -> u64 {
+    let alive: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let n = neighbours(cur, w, h, x, y)
+            let live = n == 3 || (n == 2 && cur[i] == 1)
+            next[i] = if live { 1 } else { 0 }
+            if live { alive += 1 }
+        }
+    }
+    alive
+}
+
+/// Fills about `percent` of the board with live cells, from `seed` (same seed, same board).
+pub fn scatter(mut cells: [u8], seed: u32, percent: u32) -> u64 {
+    // xorshift32: small and good enough for a game board. 0 would stay 0 forever.
+    let s: u32 = if seed == 0 { 0x9e37_79b9 } else { seed }
+    let alive: u64 = 0
+    for c in mut cells {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+        let live = s % 100 < percent
+        c = if live { 1 } else { 0 }
+        if live { alive += 1 }
+    }
+    alive
+}
+
+pub fn population(cells: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in cells { n += c.to_u64() }
+    n
+}
+
+// ---- What JavaScript calls ([u8] arrives as pointer + length) ----
+
+@export("life_step")
+pub fn life_step(cur: [u8], mut next: [u8], w: u32, h: u32) -> u32 {
+    if cur.len() != next.len() || cur.len() != w.to_u64() * h.to_u64() { return 0 }
+    step(cur, mut next, w.to_u64(), h.to_u64()).to_u32()
+}
+
+@export("life_scatter")
+pub fn life_scatter(mut cells: [u8], seed: u32, percent: u32) -> u32 {
+    scatter(mut cells, seed, percent).to_u32()
+}
+
+@export("life_population")
+pub fn life_population(cells: [u8]) -> u32 {
+    population(cells).to_u32()
+}
+
+/// The build starts here: a wasm library keeps only what this function reaches,
+/// so it calls every export once on a tiny board.
+@export("life_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 1 {
+        let a: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let b: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let _ = life_scatter(mut a, 1u32, 50u32)
+        let _ = life_step(a, mut b, 3u32, 3u32)
+        let _ = life_population(b)
+    }
+    flag
+}

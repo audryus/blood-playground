@@ -1,0 +1,10 @@
+/// Conway's Game of Life: the rules run in Blood, compiled to WebAssembly.
+/// Freestanding: no host imports and no capabilities, only its own exports.
+Package {
+    name: "life"
+    version: "0.1.0"
+    entry: "life.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["life_*"] }
+}
