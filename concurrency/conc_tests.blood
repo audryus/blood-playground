@@ -1,0 +1,85 @@
+namespace conc
+
+// Tests sit in `*_tests.blood` files, next to the code (like Go's `_test.go`).
+// `test "name" { ... }` is a test; `assert cond` fails it if cond is false.
+// Inside a test, `?` on a failure fails the test with that error.
+
+// ---- On real threads -------------------------------------------------------------------------
+// `provide { std.tasks.PoolTasks }` gives the code the same thread pool `main` uses.
+
+test "a scope joins every task and keeps the results" {
+    provide { std.tasks.PoolTasks } {
+        assert spawn_all(4, 10)? == [0, 10, 20, 30]
+    }
+}
+
+test "the pipeline sums the squares" {
+    provide { std.tasks.PoolTasks } {
+        assert pipeline(10) == 385
+    }
+}
+
+test "the worker pool does every job exactly once" {
+    provide { std.tasks.PoolTasks } {
+        let (per_worker, sum) = worker_pool(20, 3)?
+        let jobs: u64 = 0
+        for n in per_worker { jobs += n }
+        assert jobs == 20
+        assert sum == 2470          // 0² + 1² + ... + 19²
+    }
+}
+
+test "race keeps the fastest and with_timeout gives up" {
+    provide { std.tasks.PoolTasks } {
+        assert fastest_mirror()? == "mirror-b (40 ms)"
+        assert first_success()? == "mirror-b"
+        assert with_deadline(10, 200)? == "finished"
+        assert with_deadline(300, 20)? == "timed out"
+    }
+}
+
+test "the mutex and the atomic lose no increment" {
+    provide { std.tasks.PoolTasks } {
+        assert counters(6, 2000) == (12000, 12000)
+    }
+}
+
+test "workers empty a shared stack, each job taken once" {
+    provide { std.tasks.PoolTasks } {
+        let (per_worker, left) = shared_stack(5000, 4)
+        let taken: u64 = 0
+        for n in per_worker { taken += n }
+        assert taken == 5000
+        assert left == 0
+    }
+}
+
+test "an atomic index hands out every job exactly once" {
+    provide { std.tasks.PoolTasks } {
+        // jobs are 0, 2, 4, ..., 1998: their sum is 2 * (0 + ... + 999) = 999000.
+        assert atomic_next(1000, 4) == 999000
+    }
+}
+
+test "par_map gives the same answer as one core" {
+    provide { std.tasks.PoolTasks } {
+        assert primes_parallel(100_000, 7) == count_primes(0, 100_000)
+        assert count_primes(0, 100) == 25
+    }
+}
+
+// ---- On the deterministic scheduler ----------------------------------------------------------
+// `std.tasks.Tasks.Deterministic` runs the tasks in turns on ONE thread, in a seeded order, and
+// `sleep` moves a virtual clock. Run it with `blood test --engine vm` (`make test` does): the
+// same order every time, and the sleeps (about 350 ms here) take no real time. A test that
+// fails here fails the same way every time, which helps a lot with concurrency bugs.
+// Go has nothing like this built in.
+
+test "deterministic: the scope still waits for everyone" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert spawn_all(5, 200)? == [0, 10, 20, 30, 40]
+        assert pipeline(10) == 385
+        let (a, b) = two_at_once()?
+        assert a == 70 && b == "done"
+    }
+}

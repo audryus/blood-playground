@@ -1,0 +1,95 @@
+namespace conc
+
+// The tour: runs one demo from each file and prints what happened and how long it took.
+
+/// Milliseconds since `start`. `std.perf.now_ns()` is a nanosecond clock for measuring.
+fn elapsed_ms(start: u64) -> u64 {
+    (std.perf.now_ns() - start) / 1_000_000
+}
+
+/// [1, 2, 3] as text. Not `pub`: only this namespace uses it.
+fn show(v: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    // "$x" puts x into the text, like fmt.Sprint(x). Use "${...}" for an expression.
+    for x in v { parts.push("$x") }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// Prints one line. It `needs { std.sys.Stdio }`: printing touches the outside world, so it
+/// says so, and only a caller that has Stdio can call it.
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))?
+}
+
+/// Every demo in order. Its `needs` and `fails` add up those of everything it calls.
+fn run() needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, std.tasks.Cancelled, Unreachable } {
+    say("Blood concurrency tour (${std.tasks.Tasks.width()} cores)\n")?
+
+    say("1. go + WaitGroup  ->  scope { fork { ... } }")?
+    let t = std.perf.now_ns()
+    let r = spawn_all(5, 200)?
+    say("   5 jobs of 200 ms each -> ${show(r)} in ${elapsed_ms(t)} ms (one after another: 1000 ms)")?
+    let t2 = std.perf.now_ns()
+    // A tuple is taken apart with `let (a, b) = ...`, like Go's `a, b := f()`.
+    let (a, b) = two_at_once()?
+    say("   all { 2 different jobs } -> ($a, \"$b\") in ${elapsed_ms(t2)} ms\n")?
+
+    say("2. chan + close + range  ->  std.sync.Channel")?
+    say("   pipeline numbers -> squares -> sum, 3 tasks: 1² + ... + 100² = ${pipeline(100)}")?
+    let t3 = std.perf.now_ns()
+    let (per_worker, sum) = worker_pool(40, 4)?
+    say("   worker pool, 40 jobs on 4 workers: jobs per worker ${show(per_worker)}, sum ${sum}, ${elapsed_ms(t3)} ms\n")?
+
+    say("3. select / context  ->  race, race_ok, with_timeout, cancel")?
+    let t4 = std.perf.now_ns()
+    let m = fastest_mirror()?
+    say("   race of 3 mirrors -> \"$m\" after ${elapsed_ms(t4)} ms (the others were cancelled)")?
+    say("   race_ok, mirror-a fails -> \"${first_success()?}\"")?
+    say("   with_timeout(100 ms) on 50 ms of work  -> ${with_deadline(50, 100)?}")?
+    say("   with_timeout(100 ms) on 300 ms of work -> ${with_deadline(300, 100)?}")?
+    say("   3 workers ticking every 20 ms, cancelled at 110 ms -> ticks ${show(cancel_workers())}\n")?
+
+    say("4. sharing a variable  ->  std.sync.Mutex, std.sync.Atomic")?
+    let (mu, at) = counters(8, 10_000)
+    say("   8 tasks x 10000 increments: mutex ${mu}, atomic ${at} (expected 80000)")?
+    let (popped, left) = shared_stack(10_000, 4)
+    say("   4 workers popping one shared stack of 10000 jobs: jobs per worker ${show(popped)}, left ${left}")?
+    say("   4 workers taking indexes from one Atomic, no lock: total ${atomic_next(10_000, 4)} (expected 99990000)\n")?
+
+    say("5. parallel CPU work  ->  std.tasks.par_map")?
+    let t5 = std.perf.now_ns()
+    let one = count_primes(0, 3_000_000)
+    let seq_ms = elapsed_ms(t5)
+    let t6 = std.perf.now_ns()
+    let many = primes_parallel(3_000_000, 32)
+    let par_ms = elapsed_ms(t6)
+    say("   primes below 3 million: ${one} on 1 core in ${seq_ms} ms, ${many} with par_map in ${par_ms} ms")?
+}
+
+/// The program starts here. Returning a u8 sets the exit status (0 = success).
+pub fn main() -> u8 {
+    // `provide { ... } { ... }` picks the real implementations for everything `run` needs:
+    // - std.sys.Host: the operating system (here, Stdio for printing).
+    // - std.tasks.PoolTasks: a pool of OS threads, one per core. That's what makes `fork`
+    //   and `par_map` truly parallel. A test can provide Tasks.Deterministic instead.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            // One arm per error type `run` can fail with. `{ .. }` ignores the fields.
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: could not write the output")
+                1
+            }
+            std.tasks.Cancelled { .. } => {
+                std.sys.Stdio.eprintln("error: a task was cancelled")
+                1
+            }
+            Unreachable { host } => {
+                std.sys.Stdio.eprintln("error: $host is unreachable")
+                1
+            }
+        }
+    }
+}

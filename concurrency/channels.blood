@@ -1,0 +1,145 @@
+namespace conc
+
+// ============================================================================================
+// Channels: how tasks talk to each other
+// ============================================================================================
+//
+//  Go                           Blood
+//  ch := make(chan int, 4)      let ch = std.sync.Channel.new<u64>(4)   // buffer of 4; 0 = no limit
+//  ch <- v                      ch.send(v)              // waits while the buffer is full
+//  v := <-ch                    ch.recv()               // waits for an item
+//  close(ch)                    std.sync.Channel.close(ch)
+//  for v := range ch { }        while (try ch.recv()).ok() is .Some(v) { }   // see below
+//                               defer std.sync.Channel.release(move ch)     // free it, once
+//
+// Like Go's, a Blood channel can have many senders and many receivers, and tasks only *borrow*
+// it, so one channel can be shared by any number of forks.
+//
+// After `close`, `recv` still hands out what's left in the buffer, then fails with
+// `std.sync.ChannelClosed`. That failure is how a receiver learns "there's nothing more", the
+// same as `range` ending in Go.
+//
+// The channel itself is *linear* (it owns a buffer), so it must be freed exactly once:
+// `defer Channel.release(move ch)` does it when the function ends, whatever path it takes.
+// `move ch` means "hand the channel itself over to `release`": after that, no one can use it.
+
+/// Go's `for v := range ch { f(v) }`: calls `f` for each item until the channel is closed and empty.
+///
+/// `while (try ch.recv()).ok() is .Some(v)` reads, from the inside out:
+/// - `ch.recv()` waits for an item, and fails with `ChannelClosed` when there are no more.
+/// - `try ...` turns that into a value instead of a failure: `.Ok(item)` or `.Err(ChannelClosed)`.
+/// - `.ok()` turns it into an Option: `.Some(item)` or `.None`.
+/// - `while X is .Some(v)` repeats while it matches, and names the item `v` inside the loop.
+///
+/// `f: u64 -> ()` means f is a function that takes a u64 and returns nothing.
+/// `from { f }` is a note for the compiler about what the closure borrows from its caller;
+/// you can read the type as just `u64 -> ()`.
+///
+/// Call it with a trailing block (like Kotlin, Swift or Ruby):
+///     for_each(squares) { v => total += v }
+/// which is the same as passing the closure as the last argument:
+///     for_each(squares, { v => total += v })
+/// A named function works too, without the braces: `for_each(squares, print_it)`.
+pub fn for_each(ch: std.sync.Channel<u64>, f: u64 -> () from { f }) {
+    while (try ch.recv()).ok() is .Some(v) {
+        f(v)
+    }
+}
+
+/// A three-stage pipeline, each stage in its own task:
+///
+///     producer --nums--> squarer --squares--> this task (adds them up)
+///
+/// Closing a channel tells the next stage "no more", exactly like `close(ch)` in Go.
+pub fn pipeline(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let nums = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move nums)
+    let squares = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move squares)
+    let total: u64 = 0
+    scope {
+        // Stage 1: send 1, 2, ..., n, then close. `1..=n` includes n; `1..n` would stop before it.
+        let producer = fork {
+            for i in 1..=n {
+                // `send` returns a Result (it fails if the channel was closed under us).
+                // `let _ =` says "I'm deliberately ignoring it", like `_ =` in Go.
+                let _ = nums.send(i)
+            }
+            std.sync.Channel.close(nums)
+        }
+        // Stage 2: square each number. When `nums` is closed and empty, for_each returns,
+        // and this stage closes `squares` so stage 3 knows it's done too.
+        let squarer = fork {
+            for_each(nums) { v => let _ = squares.send(v * v) }
+            std.sync.Channel.close(squares)
+        }
+        // Stage 3 is the current task. The buffers hold only 2 items, so the 3 stages have to
+        // run at the same time: a stage that runs ahead waits for the next one to catch up.
+        for_each(squares) { v => total += v }
+        // Both tasks can't fail (their error type is NoError), so join_ok hands back the value
+        // directly, no Result to check.
+        std.tasks.Task.join_ok(move producer)
+        std.tasks.Task.join_ok(move squarer)
+    }
+    total
+}
+
+/// One finished job, sent from a worker back to the boss.
+/// `@derive(Copy)`: it's only numbers, so copying it is cheap, like a Go struct value.
+@derive(Copy)
+pub struct Done {
+    pub job: u64
+    pub worker: u64
+    pub result: u64
+}
+
+/// A worker pool: `workers` tasks all read from ONE jobs channel (fan-out) and all write to ONE
+/// results channel (fan-in). Whoever is free takes the next job. Returns how many jobs each
+/// worker did, and the sum of all the results.
+pub fn worker_pool(jobs_n: u64, workers: u64) -> (Vec<u64>, u64) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let jobs = std.sync.Channel.new<u64>(4)
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.new<Done>(0)
+    defer std.sync.Channel.release(move results)
+    let outcomes: Vec<Result<(), std.tasks.Cancelled>> = []
+    scope {
+        let pool = Vec.new_linear<std.tasks.Task<(), std.tasks.Cancelled>>()
+        for w in 0..workers {
+            pool.push_linear(fork {
+                // The worker's whole life: take a job, do it, send the result, repeat.
+                // This is NOT an endless loop: when the boss closes `jobs` and the buffer is
+                // empty, the condition is `.None`, the loop ends, and so does this task.
+                while (try jobs.recv()).ok() is .Some(job) {
+                    // Fake work of 4 to 20 ms, different per job and worker, so the jobs don't
+                    // split evenly: a worker that gets short jobs comes back sooner and takes more.
+                    // `.to_i64()` converts: Blood never converts number types silently.
+                    std.tasks.sleep(ms(((job * 7 + w * 3) % 5 + 1).to_i64() * 4))?
+                    // `Done { job, worker: w, ... }`: `job` alone means `job: job`.
+                    let _ = results.send(Done { job, worker: w, result: job * job })
+                }
+            })
+        }
+        // The boss hands out the jobs. With a buffer of 4, `send` waits whenever 4 jobs are
+        // already waiting, so the boss never runs far ahead of the workers.
+        for j in 0..jobs_n {
+            let _ = jobs.send(j)
+        }
+        // "No more jobs": each worker's `while` ends once the last job is taken.
+        std.sync.Channel.close(jobs)
+        // Wait for every worker (the WaitGroup again).
+        Vec.drain_with(move pool) { move t => outcomes.push(std.tasks.Task.join(move t)) }
+    }
+    // Only now, with every worker joined, pass any failure up.
+    for r in outcomes { r.clone()? }
+
+    // Every worker has finished, so no more results are coming: close, then read them all.
+    std.sync.Channel.close(results)
+    let per_worker = Vec.filled(workers, 0u64)     // [0, 0, 0, 0]
+    let sum: u64 = 0
+    while (try results.recv()).ok() is .Some(d) {
+        per_worker[d.worker] += 1
+        sum += d.result
+    }
+    // A tuple, like Go's multiple return values.
+    (per_worker, sum)
+}

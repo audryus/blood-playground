@@ -1,0 +1,90 @@
+namespace conc
+
+// ============================================================================================
+// race, race_ok, with_timeout, cancel: Blood's `select` and `context`
+// ============================================================================================
+//
+//  Go                                              Blood
+//  select { case <-a: ...; case <-b: ... }         race { a, b }          first result wins
+//  ctx, _ := context.WithTimeout(ctx, d)           with_timeout(d) { }    give up after d
+//  ctx, cancel := context.WithCancel(ctx)          scope_token().cancel() stop the workers
+//
+// In Go, cancelling a context only *asks* goroutines to stop; they may keep running after
+// select has moved on. In Blood, `race` and `with_timeout` cancel the losers AND wait for them
+// to finish before going on, so nothing is left running in the background.
+//
+// Cancelling wakes a task that is waiting in `sleep`, `recv` or `send`: `sleep` then fails with
+// `std.tasks.Cancelled`, and that's how the task notices it should stop.
+
+/// Asks 3 mirrors for the same file and keeps the fastest. Each `{ ... }` arm runs in its own
+/// task; the first to finish gives the result, and the other two are cancelled mid-sleep.
+pub fn fastest_mirror() -> str needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    race {
+        { std.tasks.sleep(ms(120))?; "mirror-a (120 ms)" },
+        { std.tasks.sleep(ms(40))?; "mirror-b (40 ms)" },
+        { std.tasks.sleep(ms(80))?; "mirror-c (80 ms)" },
+    }
+}
+
+/// An error type. Blood errors are ordinary structs (or enums), raised with `fail`.
+pub struct Unreachable { pub host: str }
+
+/// `race` would stop at the first *result*, even a failure. `race_ok` keeps waiting for the
+/// first *success*: here mirror-a fails at once, and mirror-b still wins 30 ms later.
+/// (It fails only if every arm fails, with the first arm's error.)
+pub fn first_success() -> str needs { std.tasks.Tasks } fails { std.tasks.Cancelled, Unreachable } {
+    race_ok {
+        { fail Unreachable { host: "mirror-a" } },
+        { std.tasks.sleep(ms(30))?; "mirror-b" },
+    }
+}
+
+/// Runs `work_ms` of work with a limit of `limit_ms`. If time runs out, `with_timeout` cancels
+/// the work, waits for it, and fails with `std.tasks.Timeout`.
+///
+/// `try { ... } catch { ... }` handles failures, like a Go `if err != nil` that switches on the
+/// error's type:
+/// - `std.tasks.Timeout => "timed out"`: if it timed out, the value is "timed out".
+/// - `_ => ?`: any other failure (here `Cancelled`) goes up to our caller unchanged.
+pub fn with_deadline(work_ms: i64, limit_ms: i64) -> str needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    try {
+        with_timeout(ms(limit_ms)) {
+            std.tasks.sleep(ms(work_ms))?
+            "finished"
+        }
+    } catch {
+        std.tasks.Timeout => "timed out"
+        _ => ?
+    }
+}
+
+/// Stops workers from the outside, like calling `cancel()` on a Go context.
+/// 3 workers tick every 20 ms; after 110 ms this task cancels the whole scope.
+/// Returns how many ticks each worker managed (5 each: at 20, 40, 60, 80 and 100 ms).
+pub fn cancel_workers() -> Vec<u64> needs { std.tasks.Tasks } {
+    let ticks: Vec<u64> = []
+    scope {
+        // A token for this scope. Cancelling it cancels every task in the scope.
+        let tok = std.tasks.scope_token()
+        let hs = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..3 {
+            hs.push_linear(fork {
+                let n: u64 = 0
+                // `loop { }` repeats until a `break` (Go: `for { }`). Here, `while` doesn't fit:
+                // the exit is in the middle of the body, when `sleep` reports a cancel.
+                loop {
+                    // `catch { Cancelled => break }`: if this sleep fails with Cancelled,
+                    // leave the loop. Otherwise carry on.
+                    std.tasks.sleep(ms(20)) catch { std.tasks.Cancelled => break }
+                    n += 1
+                }
+                n
+            })
+        }
+        // `?? ()` means "if this fails, use () (nothing) instead": we don't care here.
+        std.tasks.sleep(ms(110)) ?? ()
+        tok.cancel()
+        Vec.drain_with(move hs) { move t => ticks.push(std.tasks.Task.join_ok(move t)) }
+    }
+    ticks
+}

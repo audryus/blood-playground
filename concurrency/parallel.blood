@@ -1,0 +1,48 @@
+namespace conc
+
+// ============================================================================================
+// par_map: parallel CPU work without writing the plumbing
+// ============================================================================================
+//
+// Go: to use every core, you split the slice yourself, start N goroutines, give each a part,
+//     collect the results in a slice and wait with a WaitGroup.
+// Blood: `std.tasks.par_map(items) { x => f(x) }` runs f on every item, spread over all cores,
+//     and returns the results in the same order as the items. `std.tasks.Tasks.width()` says how
+//     many cores it uses (`BLOOD_THREADS=2` limits it, like Go's GOMAXPROCS).
+//
+// The closure may only *read* what it captures: the same rule as `fork`.
+
+/// Is `n` a prime? Slow on purpose (it tries every divisor), so there's real CPU work to spread.
+pub fn is_prime(n: u64) -> bool {
+    if n < 2 { return false }
+    let d: u64 = 2
+    // `while cond { }` is Go's `for cond { }`.
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    true
+}
+
+/// How many primes are in [lo, hi): `lo..hi` includes lo and stops before hi.
+pub fn count_primes(lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0
+    // Blood's `for` only walks over something: a range (`0..10`) or a collection (`for x in xs`).
+    // For "repeat while a condition holds" there is `while`, and for "repeat until break", `loop`.
+    for i in lo..hi {
+        if is_prime(i) { n += 1 }
+    }
+    n
+}
+
+/// Splits [0, limit) into `chunks` equal ranges and counts the primes of each on a different core.
+pub fn primes_parallel(limit: u64, chunks: u64) -> u64 needs { std.tasks.Tasks } {
+    // Chunk numbers 0, 1, ..., chunks - 1. Chunk c covers [c * limit / chunks, (c + 1) * limit / chunks).
+    let ids: Vec<u64> = []
+    for c in 0..chunks { ids.push(c) }
+    // One call does all the work: each chunk number becomes that chunk's prime count, in parallel.
+    let counts = std.tasks.par_map(ids) { c => count_primes(c * limit / chunks, (c + 1) * limit / chunks) }
+    let total: u64 = 0
+    for c in counts { total += c }
+    total
+}

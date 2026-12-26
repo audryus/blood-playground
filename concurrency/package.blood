@@ -1,0 +1,5 @@
+Package {
+    name: "conc"
+    version: "0.1.0"
+    entry: "conc.main"
+}

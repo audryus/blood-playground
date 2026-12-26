@@ -1,0 +1,90 @@
+// Every .blood file starts by naming its namespace. All files with `namespace conc`
+// form one module, like files in the same Go package.
+namespace conc
+
+// ============================================================================================
+// fork and scope: Blood's `go` and `sync.WaitGroup`
+// ============================================================================================
+//
+// Go:
+//     var wg sync.WaitGroup
+//     for i := 0; i < n; i++ {
+//         wg.Add(1)
+//         go func() { defer wg.Done(); work(i) }()
+//     }
+//     wg.Wait()
+//
+// Blood:
+//     scope {                         // opens a group of tasks
+//         let t = fork { work(i) }    // starts work(i) on another thread; `t` is its handle
+//         ...
+//     }                               // the scope can't end until every task in it has ended
+//
+// - `fork { ... }` runs the block in a new task (like `go`) and gives back a handle,
+//   `Task<T, E>`: T is what the block returns, E is the error it may fail with.
+// - `scope { ... }` is the WaitGroup, built into the language. A task can't outlive the scope that
+//   started it, so a "leaked goroutine" can't happen.
+// - The handle is *linear*: it must be used exactly once, by `Task.join` (wait and take the
+//   result) or `Task.cancel`. Forgetting it is a compile error, not a silent leak.
+
+/// A short name for "n milliseconds". `pub` makes it visible outside this namespace.
+/// `-> std.time.Duration` is the return type. The last expression is the return value: no `return`.
+pub fn ms(n: i64) -> std.time.Duration {
+    std.time.millis(n)
+}
+
+/// Pretends to be slow work (a request, a query): waits `wait_ms`, then returns `id * 10`.
+///
+/// Read the signature from left to right:
+/// - `needs { std.tasks.Tasks }`: this function uses the task scheduler (it sleeps). Every function
+///   says what outside world it touches, and `main` decides which implementation to provide.
+/// - `fails { std.tasks.Cancelled }`: the errors it can fail with, like Go's `error` return,
+///   but typed. `sleep` fails with `Cancelled` when someone cancels this task while it sleeps.
+pub fn slow_job(id: u64, wait_ms: i64) -> u64 needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    // `?` passes a failure up to the caller, like Go's `if err != nil { return err }`.
+    std.tasks.sleep(ms(wait_ms))?
+    id * 10
+}
+
+/// Starts `n` tasks at once, then waits for all of them and returns their results in order.
+/// 5 jobs of 200 ms take ~200 ms in total, not 1000 ms: they really run at the same time.
+pub fn spawn_all(n: u64, wait_ms: i64) -> Vec<u64> needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    // `let` declares a variable. Every variable can be changed; there's no `let mut`.
+    let results: Vec<u64> = []
+    scope {
+        // A Vec that can hold linear values (task handles). A plain Vec would let you drop one
+        // without joining it, so linear values need the `_linear` methods.
+        let handles = Vec.new_linear<std.tasks.Task<u64, std.tasks.Cancelled>>()
+        for i in 0..n {
+            // `fork { slow_job(i, wait_ms)? }` starts the job and returns its handle at once,
+            // without waiting. `i` and `wait_ms` are numbers, so the task gets its own copy.
+            handles.push_linear(fork { slow_job(i, wait_ms)? })
+        }
+
+        // Now wait for every task (this is `wg.Wait()`).
+        // `{ move t => ... }` is a closure (Go: `func(t Task) { ... }`). `move t` means the closure
+        // takes ownership of each handle; `drain_with` empties the Vec into it, one by one.
+        // `Task.join(move t)` waits for the task and gives back a `Result`: `.Ok(value)` or `.Err(e)`.
+        //
+        // Why not `results.push(Task.join(move t)?)` right away? If one task failed, `?` would
+        // return at once and the other handles would never be joined. The compiler refuses that
+        // (linear_not_consumed), so join everything first and look at the errors afterwards.
+        let outcomes: Vec<Result<u64, std.tasks.Cancelled>> = []
+        Vec.drain_with(move handles) { move t => outcomes.push(std.tasks.Task.join(move t)) }
+        for r in outcomes {
+            results.push(r.clone()?)
+        }
+    }
+    results
+}
+
+/// Two *different* jobs at the same time, each with its own result type.
+/// `all { a, b }` runs a and b at once and gives back the tuple `(a, b)`. If one fails, the other
+/// is cancelled and the error goes up. That's Go's `errgroup`, in one line.
+pub fn two_at_once() -> (u64, str) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    all {
+        slow_job(7, 50)?,
+        // A `{ ... }` block is an expression: its last line is its value (here "done").
+        { std.tasks.sleep(ms(50))?; "done" },
+    }
+}

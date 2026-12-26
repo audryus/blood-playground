@@ -1,0 +1,117 @@
+namespace conc
+
+// ============================================================================================
+// Sharing a variable between tasks: Mutex and Atomic
+// ============================================================================================
+//
+// "Data races don't compile" doesn't mean tasks can't share data. It means they can't share it
+// *unprotected*. A fork may:
+//
+//   - read anything it borrows (a Vec, a str, a struct): reading from many threads is safe.
+//   - change shared data only through a type made for it: `Mutex`, `Atomic` or a `Channel`.
+//
+// What the compiler refuses is changing a plain variable from inside a fork:
+//
+//     let n: u64 = 0
+//     scope { let a = fork { n += 1 } ... }    // error: worker_violation
+//
+// Go compiles that and you find the bug later, with `go test -race`, if a test hits it.
+//
+//  Go                                   Blood
+//  var mu sync.Mutex; var n int         let m = std.sync.Mutex.new(0u64)     // the Mutex OWNS n
+//  mu.Lock(); n++; mu.Unlock()          m.with { mut n => n += 1 }           // locked only inside
+//  var n atomic.Uint64; n.Add(1)        let a = std.sync.Atomic.new(0u64); a.fetch_add(1, .Relaxed)
+//
+// In Go, the mutex and the variable it protects are two separate things, and nothing stops you
+// touching `n` without locking. In Blood the value lives *inside* the Mutex: the only way to
+// reach it is `m.with { mut n => ... }`, which locks before and unlocks after (even on failure).
+// `mut n` means "n is borrowed so the block can change it".
+
+/// `tasks` tasks each add 1, `times` times, to one counter behind a Mutex and to one Atomic.
+/// Neither loses an increment: 8 x 10000 gives exactly 80000.
+pub fn counters(tasks: u64, times: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let m = std.sync.Mutex.new(0u64)
+    let a = std.sync.Atomic.new(0u64)
+    scope {
+        let hs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..tasks {
+            hs.push_linear(fork {
+                for _ in 0..times {
+                    m.with { mut n => n += 1 }
+                    // `.Relaxed` is the memory order (as in C++ and Go's sync/atomic).
+                    // Relaxed is enough for a counter that nobody reads until the end.
+                    let _ = a.fetch_add(1, .Relaxed)
+                }
+            })
+        }
+        Vec.drain_with(move hs) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    // `into_inner(move m)` destroys the Mutex and gives back the value inside. That's only
+    // allowed here, after the scope, because no task can still be holding it.
+    (std.sync.Mutex.into_inner(move m), std.sync.Atomic.into_inner(move a))
+}
+
+/// Your question: workers pulling jobs from ONE shared stack.
+/// The stack (a Vec) goes inside a Mutex. Each worker locks it, pops one job, unlocks, does the
+/// job, and repeats until the stack is empty. Returns how many jobs each worker did, plus how
+/// many are left (0).
+pub fn shared_stack(jobs_n: u64, workers: u64) -> (Vec<u64>, u64) needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for i in 0..jobs_n { jobs.push(i) }
+    // `move jobs`: the Vec goes INTO the Mutex. From here on, `jobs` can't be used; the only way
+    // to the data is through `stack.with`.
+    let stack = std.sync.Mutex.new(move jobs)
+    let per_worker: Vec<u64> = []
+    scope {
+        let hs = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..workers {
+            hs.push_linear(fork {
+                let done: u64 = 0
+                loop {
+                    // Lock, take the top job if there is one, unlock: all in this one line.
+                    // `Option<u64>` is "a u64 or nothing": `.Some(job)` or `.None`.
+                    // `v.pop() ?? 0`: pop fails on an empty Vec; we checked it isn't, so the
+                    // 0 is never used.
+                    let next: Option<u64> = stack.with { mut v => if v.is_empty() { .None } else { .Some(v.pop() ?? 0) } }
+                    // `let .Some(job) = next else { break }`: if next is .None, the stack is
+                    // empty, so this worker is done. Otherwise `job` is the value inside.
+                    let .Some(job) = next else { break }
+                    // The real work goes here, OUTSIDE the lock, so the others can pop meanwhile.
+                    let _ = is_prime(job)
+                    done += 1
+                }
+                done
+            })
+        }
+        Vec.drain_with(move hs) { move t => per_worker.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let left = std.sync.Mutex.into_inner(move stack)
+    (per_worker, left.len())
+}
+
+/// The same idea without a lock: the jobs are a READ-ONLY Vec, which every worker can borrow, and
+/// one Atomic counter says which job is next. `fetch_add(1)` adds 1 and returns the old value in
+/// one indivisible step, so two workers can never get the same index.
+/// Each worker adds its jobs to an Atomic total. Returns the total.
+pub fn atomic_next(jobs_n: u64, workers: u64) -> u64 needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for i in 0..jobs_n { jobs.push(i * 2) }
+    let next = std.sync.Atomic.new(0u64)
+    let total = std.sync.Atomic.new(0u64)
+    scope {
+        let hs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            hs.push_linear(fork {
+                loop {
+                    let i = next.fetch_add(1, .Relaxed)
+                    // Past the end: all jobs are taken, so this worker stops.
+                    if i >= jobs.len() { break }
+                    // Reading `jobs[i]` from many threads is fine: nobody changes `jobs`.
+                    let _ = total.fetch_add(jobs[i], .Relaxed)
+                }
+            })
+        }
+        Vec.drain_with(move hs) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Atomic.into_inner(move total)
+}
