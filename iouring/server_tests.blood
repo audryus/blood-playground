@@ -6,16 +6,18 @@ namespace iouring
 // The client work sits in `try { .. }` so that a failed request still reaches `ts.stop()` and
 // `t.join()`: the task must end before the scope can.
 
-priv fn routes(req: Request) -> Response {
-    if req.path == "/hello" {
-        Response.text(200u16, "hello, ${req.method}\n")
-    } else if req.path == "/echo" {
-        if req.method != "POST" { return Response.text(405u16, "POST only\n") }
-        Response.bytes(200u16, req.body)
-    } else if req.path == "/big" {
-        Response.bytes(200u16, pattern(4194304u64))
-    } else {
-        Response.text(404u16, "not found\n")
+priv layer iouring.Routes: iouring.Handler {
+    fn handle(req: Request) -> Response {
+        if req.path == "/hello" {
+            Response.text(200u16, "hello, ${req.method}\n")
+        } else if req.path == "/echo" {
+            if req.method != "POST" { return Response.text(405u16, "POST only\n") }
+            Response.bytes(200u16, req.body)
+        } else if req.path == "/big" {
+            Response.bytes(200u16, pattern(4194304u64))
+        } else {
+            Response.text(404u16, "not found\n")
+        }
     }
 }
 
@@ -27,11 +29,11 @@ priv fn pattern(n: u64) -> Vec<u8> {
 }
 
 test "GET through io_uring" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let r = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let r = try { client.get(ts.addr, "/hello")? }
             ts.stop()
             t.join()?
@@ -46,11 +48,11 @@ test "GET through io_uring" {
 }
 
 test "unknown path is 404" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let r = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let r = try { client.get(ts.addr, "/nope")? }
             ts.stop()
             t.join()?
@@ -73,11 +75,11 @@ priv fn keep_alive(addr: std.sys.SocketAddr) -> Vec<client.Reply> needs { std.sy
 }
 
 test "keep-alive: three requests on one connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let rs = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let rs = try { keep_alive(ts.addr)? }
             ts.stop()
             t.join()?
@@ -93,13 +95,13 @@ test "keep-alive: three requests on one connection" {
 }
 
 test "POST body larger than one ring buffer" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         // 16 KiB provided buffers: 300 KiB arrives over many RECV completions
         let body = pattern(307200u64)
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let r = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let r = try { client.post(ts.addr, "/echo", body)? }
             ts.stop()
             t.join()?
@@ -113,11 +115,11 @@ test "POST body larger than one ring buffer" {
 }
 
 test "4 MiB response arrives whole" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let r = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let r = try { client.get(ts.addr, "/big")? }
             ts.stop()
             t.join()?
@@ -142,11 +144,11 @@ priv fn pipelined(addr: std.sys.SocketAddr) -> Vec<client.Reply> needs { std.sys
 }
 
 test "pipelined requests are answered in order" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let rs = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let rs = try { pipelined(ts.addr)? }
             ts.stop()
             t.join()?
@@ -167,11 +169,11 @@ priv fn bad_request(addr: std.sys.SocketAddr) -> (client.Reply, bool) needs { st
 }
 
 test "garbage gets 400 and the connection closes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let got = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let got = try { bad_request(ts.addr)? }
             ts.stop()
             t.join()?
@@ -193,11 +195,11 @@ priv fn http10(addr: std.sys.SocketAddr) -> (client.Reply, bool) needs { std.sys
 }
 
 test "HTTP/1.0 without keep-alive closes after the reply" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let got = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let got = try { http10(ts.addr)? }
             ts.stop()
             t.join()?
@@ -223,13 +225,13 @@ priv fn hammer(addr: std.sys.SocketAddr, id: u64) -> u64 needs { std.sys.Net } f
 }
 
 test "16 clients at once, 20 requests each" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
         let ts = httptest.Server.start()?
         defer httptest.Server.close(move ts)
         let ids: Vec<u64> = []
         for i in 0u64..16u64 { ids.push(i) }
         let total = scope {
-            let t = fork { ts.run(routes)? }
+            let t = fork { ts.run()? }
             let counts = std.tasks.par_map(ids) { id => hammer(ts.addr, id) ?? 0u64 }
             ts.stop()
             t.join()?
@@ -238,5 +240,42 @@ test "16 clients at once, 20 requests each" {
         let sum: u64 = 0u64
         for n in total { sum += n }
         assert sum == 320u64
+    }
+}
+
+test "4 rings on one port: 32 clients, 20 requests each" {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
+        let ts = httptest.Server.start_with(Config {}, 4u64)?
+        defer httptest.Server.close(move ts)
+        let ids: Vec<u64> = []
+        for i in 0u64..32u64 { ids.push(i) }
+        let counts = scope {
+            let t = fork { ts.run()? }
+            let counts = std.tasks.par_map(ids) { id => hammer(ts.addr, id) ?? 0u64 }
+            ts.stop()
+            t.join()?
+            counts
+        }
+        let sum: u64 = 0u64
+        for n in counts { sum += n }
+        assert sum == 640u64
+    }
+}
+
+test "4 rings: big bodies both ways" {
+    provide { std.sys.Host, std.tasks.PoolTasks, iouring.Routes } {
+        let body = pattern(307200u64)
+        let ts = httptest.Server.start_with(Config {}, 4u64)?
+        defer httptest.Server.close(move ts)
+        let got = scope {
+            let t = fork { ts.run()? }
+            let got = try { (client.post(ts.addr, "/echo", body)?, client.get(ts.addr, "/big")?) }
+            ts.stop()
+            t.join()?
+            got
+        }
+        let (echo, big) = got?
+        assert echo.body == body
+        assert big.body == pattern(4194304u64)
     }
 }

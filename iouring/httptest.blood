@@ -2,62 +2,47 @@ namespace iouring.httptest
 
 // Go's httptest.NewServer for Blood: a real io_uring server on a free loopback port.
 //
-//     let ts = iouring.httptest.Server.start()?
-//     scope {
-//         let t = fork { ts.run(handler)? }   // the ring runs on a pool thread
-//         defer ts.stop()              // stops it even when a check below fails
-//         let r = iouring.client.get(ts.addr, "/hello")?
-//         ts.stop()
-//         t.join()?
+//     provide { std.sys.Host, std.tasks.PoolTasks, Routes } {   // Routes: an iouring.Handler layer
+//         let ts = iouring.httptest.Server.start()?
+//         defer iouring.httptest.Server.close(move ts)
+//         let r = scope {
+//             let t = fork { ts.run()? }                  // the rings run on pool threads
+//             let r = try { iouring.client.get(ts.addr, "/hello")? }
+//             ts.stop()
+//             t.join()?
+//             r
+//         }
+//         assert r?.status == 200u16
 //     }
-//     ts.close()
 //
-// `fork` may only borrow what is `Shareable`, and a `Server` owns its listener, so it reaches
-// the worker through a one-slot channel. The handler is named inside the `fork` because function
-// values are not `Portable`: a top-level `fn` named there is not a capture.
+// Do the client work inside `try { .. }` so `stop` and `join` always run: otherwise a failed
+// request leaves the server task running and the scope waits for it forever.
 
 pub struct Server {
     pub addr: std.sys.SocketAddr,
-    handoff: std.sync.Channel<iouring.Server>,
-    stop: iouring.Stop,
+    rings: iouring.Rings,
 }
 
+/// One ring on 127.0.0.1, free port.
 pub fn Server.start() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
-    Server.start_with(iouring.Config {})?
+    Server.start_with(iouring.Config {}, 1u64)?
 }
 
-pub fn Server.start_with(cfg: iouring.Config) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
-    let srv = iouring.Server.listen(cfg)?
-    let stop = try { srv.stopper()? } catch {
-        e => {
-            iouring.Server.close(move srv)
-            fail e
-        },
-    }
-    let addr = srv.addr()
-    let handoff: std.sync.Channel<iouring.Server> = std.sync.Channel.new(1u64)
-    match handoff.try_send(move srv) {
-        .Ok { .. } => (),
-        .Err { error } => match error {
-            .Full { item } | .Closed { item } => iouring.Server.close(move item),
-        },
-    }
-    Server { addr, handoff, stop: move stop }
+/// `rings` rings sharing one port.
+pub fn Server.start_with(cfg: iouring.Config, rings: u64) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let r = iouring.Rings.listen(cfg, rings)?
+    Server { addr: r.addr, rings: r }
 }
 
 /// Serves until `stop`. Call it once, inside `fork`.
-pub fn Server.run(ts: Server, handler: fn(iouring.Request) -> iouring.Response) needs { std.sys.Net } fails { std.sys.IoError } {
-    let srv = try { ts.handoff.recv()? } catch {
-        std.sync.ChannelClosed { .. } => fail std.sys.io_of(std.os.EBADF, "httptest: run called twice"),
-    }
-    iouring.Server.serve(move srv, ts.stop, handler)?
+pub fn Server.run(ts: Server) needs { std.sys.Net, iouring.Handler, std.tasks.Tasks } fails { std.sys.IoError } {
+    ts.rings.run()?
 }
 
-pub fn Server.stop(ts: Server) { ts.stop.signal() }
+pub fn Server.stop(ts: Server) { ts.rings.stop() }
 
 /// Releases the handle. Call after the task running `run` has been joined.
 pub fn Server.close(move ts: Server) needs { std.sys.Net } {
-    let Server { handoff, stop, .. } = move ts
-    stop.close()
-    std.sync.Channel.close_drain(move handoff) { move s => iouring.Server.close(move s) }
+    let Server { rings, .. } = move ts
+    iouring.Rings.close(move rings)
 }

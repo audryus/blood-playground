@@ -1,0 +1,94 @@
+namespace iouring
+
+// Several rings on one port: one listener per ring, all bound with SO_REUSEPORT, so the kernel
+// spreads new connections across them, and one ring per thread. A ring and its connections
+// stay on its own thread, so rings share nothing but the port, the handler service and the
+// stop eventfd (one signal wakes every ring that polls it).
+
+pub struct Rings {
+    pub addr: std.sys.SocketAddr,
+    pub count: u64,
+    // `fork` can't move a `Server` (it owns a listener), so each worker takes one from here
+    handoff: std.sync.Channel<Server>,
+    stop: Stop,
+}
+
+/// Binds `count` listeners on `cfg.addr` (port 0: the first picks it, the rest share it).
+pub fn Rings.listen(cfg: Config, count: u64) -> Rings needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.num.max(count, 1u64)
+    let first = Server.listen_shared(cfg, n > 1u64)?
+    let addr = first.addr()
+    let stop = try { first.stopper()? } catch {
+        e => {
+            Server.close(move first)
+            fail e
+        },
+    }
+    let handoff: std.sync.Channel<Server> = std.sync.Channel.new(n)
+    give(handoff, move first)
+    let more = Config { addr, ..cfg }
+    for _ in 1u64..n {
+        let r = try { Server.listen_shared(more, true)? }
+        match r {
+            .Ok { value } => give(handoff, move value),
+            .Err { error } => {
+                stop.close()
+                std.sync.Channel.close_drain(move handoff) { move s => Server.close(move s) }
+                fail error
+            },
+        }
+    }
+    Rings { addr, count: n, handoff, stop: move stop }
+}
+
+/// Runs every ring, each on its own task, until `stop`; fails with the first ring's error.
+/// Needs `std.tasks.PoolTasks` (or another `Tasks`) with room for `count` blocked tasks.
+pub fn Rings.run(r: Rings) needs { std.sys.Net, iouring.Handler, std.tasks.Tasks } fails { std.sys.IoError } {
+    let results = scope {
+        let tasks: Vec<std.tasks.Task<(), std.sys.IoError>> = []
+        for _ in 0u64..r.count {
+            tasks.push(fork { run_one(r)? })
+        }
+        let out: Vec<Result<(), std.sys.IoError>> = []
+        for t in move tasks { out.push(t.join()) }
+        out
+    }
+    for res in move results {
+        match res {
+            .Ok { .. } => (),
+            .Err { error } => {
+                r.stop.signal()
+                fail error
+            },
+        }
+    }
+}
+
+priv fn run_one(r: Rings) needs { std.sys.Net, iouring.Handler } fails { std.sys.IoError } {
+    let srv = try { r.handoff.recv()? } catch {
+        std.sync.ChannelClosed { .. } => fail std.sys.io_of(std.os.EBADF, "rings: run called twice"),
+    }
+    let res = try { Server.serve(move srv, r.stop)? }
+    // one ring failing takes the others down with it
+    if res.is_err() { r.stop.signal() }
+    res?
+}
+
+/// Asks every ring to return. Thread-safe; safe to call more than once.
+pub fn Rings.stop(r: Rings) { r.stop.signal() }
+
+/// Releases the listeners that never ran and the stop handle. Call after `run` has returned.
+pub fn Rings.close(move r: Rings) needs { std.sys.Net } {
+    let Rings { handoff, stop, .. } = move r
+    stop.close()
+    std.sync.Channel.close_drain(move handoff) { move s => Server.close(move s) }
+}
+
+priv fn give(ch: std.sync.Channel<Server>, move s: Server) needs { std.sys.Net } {
+    match ch.try_send(move s) {
+        .Ok { .. } => (),
+        .Err { error } => match error {
+            .Full { item } | .Closed { item } => Server.close(move item),
+        },
+    }
+}

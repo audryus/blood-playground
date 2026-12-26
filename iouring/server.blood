@@ -5,7 +5,8 @@ namespace iouring
 // The kernel does the socket work: one ring accepts connections, receives with multishot RECV
 // into a pool of provided buffers (128 x 16 KiB, owned by the ring), and sends responses. This
 // code only reacts to completions (CQEs): it copies received bytes into the connection's buffer,
-// parses requests, calls the handler and queues the response. One thread, no epoll.
+// parses requests, calls the handler and queues the response. One ring per thread, no epoll;
+// `rings.blood` runs several rings on one port.
 
 @derive(Copy)
 pub struct Config {
@@ -15,9 +16,21 @@ pub struct Config {
     pub backlog: i32 = 1024,
 }
 
-/// A bound listener. Move it into `serve` with a handler; `serve` runs the ring on the calling
-/// thread until its [[Stop]] is signalled, then closes the listener. (The handler is not part of
-/// `Server` because function values cannot cross threads, and a `Server` can.)
+/// What the server calls for each request. Provide it as a layer:
+///
+///     layer Routes: iouring.Handler {
+///         fn handle(req: iouring.Request) -> iouring.Response { .. }
+///     }
+///     provide { std.sys.Host, Routes } { .. }
+///
+/// It is a `shareable` service, not a function value, because function values cannot cross
+/// threads and every ring runs on its own thread.
+pub shareable service iouring.Handler {
+    fn handle(req: Request) -> Response;
+}
+
+/// A bound listener. Move it into `serve`, which runs the ring on the calling thread until its
+/// [[Stop]] is signalled, then closes the listener.
 pub linear struct Server {
     listener: std.os.Fd,
     port: u16,
@@ -30,9 +43,15 @@ pub struct Stop {
     wake: std.sys.UringWake,
 }
 
-/// Binds `cfg.addr` (port 0 picks a free one) for `handler`.
+/// Binds `cfg.addr` (port 0 picks a free one).
 pub fn Server.listen(cfg: Config) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.Net.listen(cfg.addr, std.sys.ListenOptions { backlog: cfg.backlog })?
+    Server.listen_shared(cfg, false)?
+}
+
+/// Binds with `SO_REUSEPORT` when `reuse_port` is set, so several servers (one per ring) can
+/// listen on one port and the kernel spreads new connections across them.
+pub fn Server.listen_shared(cfg: Config, reuse_port: bool) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(cfg.addr, std.sys.ListenOptions { backlog: cfg.backlog, reuse_port })?
     let port = try { std.sys.Net.local_port(fd)? } catch {
         e => {
             std.sys.Net.close_quiet(move fd)
@@ -80,9 +99,9 @@ priv const BUFFER_SHIFT: u32 = 16u32
 
 priv fn ud(kind: u64, slot: u64) -> u64 { (kind << 32u64) | slot }
 
+@derive(Copy)
 priv struct Ctx {
     cfg: Config,
-    handler: fn(Request) -> Response,
 }
 
 priv struct Conn {
@@ -111,9 +130,9 @@ priv fn Conn.open(raw: i32) -> Conn {
 
 /// Runs the ring until `stop` is signalled. Open connections and the listener are closed on the
 /// way out.
-pub fn Server.serve(move s: Server, stop: Stop, handler: fn(Request) -> Response) needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn Server.serve(move s: Server, stop: Stop) needs { std.sys.Net, iouring.Handler } fails { std.sys.IoError } {
     defer close_listener(move s)
-    let cx = Ctx { cfg: s.cfg, handler }
+    let cx = Ctx { cfg: s.cfg }
     let .Some(native) = std.sys.Net.native_fd(s.listener) else { fail std.sys.io_of(std.os.ENOSYS, "io_uring") }
     let .Some(ring) = std.sys.Uring.open(native) else { fail std.sys.io_of(std.os.ENOSYS, "io_uring") }
     let conns: Vec<Conn> = []
@@ -158,7 +177,7 @@ pub fn Server.serve(move s: Server, stop: Stop, handler: fn(Request) -> Response
     }
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cqe: std.sys.UringCqe, cx: Ctx) needs { std.sys.Net } {
+priv fn on_recv(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cqe: std.sys.UringCqe, cx: Ctx) needs { std.sys.Net, iouring.Handler } {
     let more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
     if !more { c.recv_armed = false }
     if cqe.res > 0 {
@@ -179,7 +198,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cqe: std.sys.Ur
     }
 }
 
-priv fn on_sent(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cqe: std.sys.UringCqe, move buf: std.bytes.Bytes, cx: Ctx) needs { std.sys.Net } {
+priv fn on_sent(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cqe: std.sys.UringCqe, move buf: std.bytes.Bytes, cx: Ctx) needs { std.sys.Net, iouring.Handler } {
     c.sending = false
     if cqe.res < 0 {
         begin_close(ring, mut c)
@@ -202,7 +221,7 @@ priv fn on_sent(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cqe: std.sys.Ur
 
 /// Answers the next whole request in `c.inbuf`, if there is one. One response in flight at a
 /// time per connection; pipelined requests wait in `inbuf` until the send completes.
-priv fn respond(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cx: Ctx) needs { std.sys.Net } {
+priv fn respond(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cx: Ctx) needs { std.sys.Net, iouring.Handler } {
     if c.sending || c.closing { return }
     let out = std.bytes.Bytes.new()
     match parse_request(c.inbuf.view_of(), cx.cfg.max_head, cx.cfg.max_body) {
@@ -215,8 +234,7 @@ priv fn respond(mut ring: std.sys.Uring, mut c: Conn, slot: u64, cx: Ctx) needs 
         .Done { req, used, keep_alive } => {
             c.inbuf.consume(used)
             if !keep_alive { c.close_after_send = true }
-            let h = cx.handler
-            encode_response(h(req), keep_alive, mut out)
+            encode_response(iouring.Handler.handle(req), keep_alive, mut out)
         },
     }
     c.sent = 0u64

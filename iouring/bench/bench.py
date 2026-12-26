@@ -8,10 +8,13 @@ BUILD = os.path.join(HERE, "..", "build")
 LOAD_CPUS = "3,4,5,9,10,11"
 TICK = os.sysconf("SC_CLK_TCK")
 
+# (name, argv with {port}, CPUs, env)
 SERVERS = [
-    ("blood-uring-1t", [os.path.join(BUILD, "iouring")], "0", {}),
-    ("go-1proc", [os.path.join(BUILD, "gosrv")], "0", {"GOMAXPROCS": "1"}),
-    ("go-6proc", [os.path.join(BUILD, "gosrv")], "0,1,2,6,7,8", {"GOMAXPROCS": "6"}),
+    ("blood-1ring", [os.path.join(BUILD, "iouring"), "{port}", "1"], "0", {}),
+    ("go-1proc", [os.path.join(BUILD, "gosrv"), "{port}"], "0", {"GOMAXPROCS": "1"}),
+    ("blood-3rings", [os.path.join(BUILD, "iouring"), "{port}", "3"], "0,1,2,6,7,8", {}),
+    ("blood-6rings", [os.path.join(BUILD, "iouring"), "{port}", "6"], "0,1,2,6,7,8", {}),
+    ("go-6proc", [os.path.join(BUILD, "gosrv"), "{port}"], "0,1,2,6,7,8", {"GOMAXPROCS": "6"}),
 ]
 WORKLOADS = [
     ("GET /hello c=64", ["-c", "64", "-path", "/hello"]),
@@ -49,7 +52,7 @@ for rnd in range(ROUNDS):
     for name, cmd, cpus, env in SERVERS:
         for wname, wargs in WORKLOADS:
             port += 1
-            p = subprocess.Popen(["taskset", "-c", cpus] + cmd + [str(port)], env={**os.environ, **env},
+            p = subprocess.Popen(["taskset", "-c", cpus] + [a.replace("{port}", str(port)) for a in cmd], env={**os.environ, **env},
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 wait_port(port)
@@ -61,7 +64,7 @@ for rnd in range(ROUNDS):
                 r["rss_peak_mb"] = hwm_kb(p.pid) / 1024
                 r.update(round=rnd, server=name, workload=wname)
                 results.append(r)
-                print(f"{rnd} {name:15} {wname:22} {r['rps']:>9.0f} rps  p50 {r['p50_ms']:.3f}  p99 {r['p99_ms']:.3f} ms  "
+                print(f"{rnd} {name:13} {wname:22} {r['rps']:>9.0f} rps  p50 {r['p50_ms']:.3f}  p99 {r['p99_ms']:.3f} ms  "
                       f"cpu {r['server_cpu_s']:.1f}s  {r['req_per_cpu_s']:>8.0f} req/cpu-s  rss {r['rss_peak_mb']:.1f} MB  err {r['errors']}",
                       flush=True)
             finally:
