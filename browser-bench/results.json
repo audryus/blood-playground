@@ -1,0 +1,262 @@
+{
+  "example/blood": [
+    {
+      "wall": 0.13066810600048484,
+      "cpu": 0.03114900000000001,
+      "peak_mib": 26.37890625,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.13105122200067854,
+      "cpu": 0.028957999999999956,
+      "peak_mib": 21.8623046875,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.13300542300021334,
+      "cpu": 0.031060000000000004,
+      "peak_mib": 22.3779296875,
+      "rc": 0,
+      "err": "",
+      "png": true
+    }
+  ],
+  "example/zen": [
+    {
+      "wall": 0.6919332489997032,
+      "cpu": 0.625289,
+      "peak_mib": 151.82421875,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 0.6291420570005357,
+      "cpu": 0.635815,
+      "peak_mib": 157.326171875,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 0.707633440999416,
+      "cpu": 0.607079,
+      "peak_mib": 150.7373046875,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    }
+  ],
+  "wikipedia/blood": [
+    {
+      "wall": 0.3212278820001302,
+      "cpu": 0.19996199999999997,
+      "peak_mib": 80.70703125,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.2932748490002268,
+      "cpu": 0.20524300000000006,
+      "peak_mib": 86.5126953125,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.3238810200000444,
+      "cpu": 0.2099700000000001,
+      "peak_mib": 81.7109375,
+      "rc": 0,
+      "err": "",
+      "png": true
+    }
+  ],
+  "wikipedia/zen": [
+    {
+      "wall": 1.270939687000464,
+      "cpu": 1.0072949999999998,
+      "peak_mib": 254.4921875,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 1.0459925800005294,
+      "cpu": 0.8035520000000003,
+      "peak_mib": 235.8388671875,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 1.1095947609992436,
+      "cpu": 0.9573029999999996,
+      "peak_mib": 255.853515625,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    }
+  ],
+  "hn/blood": [
+    {
+      "wall": 0.9989659740003844,
+      "cpu": 0.0258560000000001,
+      "peak_mib": 31.1484375,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 1.0215117240004474,
+      "cpu": 0.030847999999999987,
+      "peak_mib": 36.470703125,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 1.0233017400005338,
+      "cpu": 0.026181000000000454,
+      "peak_mib": 28.47265625,
+      "rc": 0,
+      "err": "",
+      "png": true
+    }
+  ],
+  "hn/zen": [
+    {
+      "wall": 1.6387514030002421,
+      "cpu": 1.079608,
+      "peak_mib": 251.2802734375,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 1.1646370710004703,
+      "cpu": 0.6035199999999996,
+      "peak_mib": 162.0556640625,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 1.13812691000021,
+      "cpu": 0.5996589999999999,
+      "peak_mib": 159.7861328125,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    }
+  ],
+  "mdn/blood": [
+    {
+      "wall": 0.40257676700002776,
+      "cpu": 0.1262150000000002,
+      "peak_mib": 54.33203125,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.37239883199981705,
+      "cpu": 0.1113839999999997,
+      "peak_mib": 58.1640625,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.345380189000025,
+      "cpu": 0.11267899999999997,
+      "peak_mib": 58.091796875,
+      "rc": 0,
+      "err": "",
+      "png": true
+    }
+  ],
+  "mdn/zen": [
+    {
+      "wall": 0.9339453409993439,
+      "cpu": 0.7353230000000006,
+      "peak_mib": 193.408203125,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 0.756404411999938,
+      "cpu": 0.6886409999999996,
+      "peak_mib": 188.345703125,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 0.745739135999429,
+      "cpu": 0.6849000000000003,
+      "peak_mib": 191.392578125,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    }
+  ],
+  "github/blood": [
+    {
+      "wall": 1.4882032790001176,
+      "cpu": 0.7231740000000006,
+      "peak_mib": 207.9892578125,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.7818003299998963,
+      "cpu": 0.6351740000000001,
+      "peak_mib": 209.9853515625,
+      "rc": 0,
+      "err": "",
+      "png": true
+    },
+    {
+      "wall": 0.7742223810000723,
+      "cpu": 0.6413039999999981,
+      "peak_mib": 211.4111328125,
+      "rc": 0,
+      "err": "",
+      "png": true
+    }
+  ],
+  "github/zen": [
+    {
+      "wall": 1.3708373440003925,
+      "cpu": 1.022093,
+      "peak_mib": 362.2333984375,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 1.0781872759998805,
+      "cpu": 0.8921750000000017,
+      "peak_mib": 340.93359375,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    },
+    {
+      "wall": 1.0077992939995966,
+      "cpu": 0.8694979999999992,
+      "peak_mib": 343.1875,
+      "rc": 0,
+      "err": "*** You are running in headless mode.",
+      "png": true
+    }
+  ]
+}
