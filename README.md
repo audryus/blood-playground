@@ -45,7 +45,7 @@ blood check        # type-check without running
 
 `iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/` and the three `web-*` projects also have a Makefile (`make run`, `make test`, `make build`).
 The `web-*` projects pin blood-web to one commit. The benchmarks were measured on 0.0.23; their READMEs say so.
-`life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`).
+`life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`), and `web-react/` also needs Node and npm.
 The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood
 Browser and Zen. See their READMEs.

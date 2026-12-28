@@ -1,76 +1,59 @@
-/// A small static server, plus the one HTML page, built with blood-web's `Head`/`Document`.
+/// Serves the built frontend: whatever `vite build` wrote to frontend/dist/.
 ///
-/// There is no build step for the JavaScript: the page's *import map* tells the browser where
-/// `react`, `react-dom/client` and `htm` live (esm.sh, a CDN that serves npm packages as ES
-/// modules). `htm` gives JSX-like templates in plain JavaScript. So the browser needs internet
-/// access for React; everything else comes from this server.
+/// The page and the JavaScript are made by Vite, not by Blood: dist/index.html, the bundle in
+/// dist/assets/ (React, the shell, the chart, blood-dom), and dist/ledger.wasm, the Blood island,
+/// which Vite copies from frontend/public/. This server only hands those files out, the way any
+/// static host would.
 namespace server
 
-/// Exact versions, so the page doesn't change under you. `?external=react` makes react-dom use
-/// *our* `react` entry instead of bundling its own copy: one React for the whole page, which
-/// matters because the shell and the chart (mounted from inside the Blood island) share it.
-pub const REACT_URL: str = "https://esm.sh/react@19.1.0"
-pub const REACT_DOM_URL: str = "https://esm.sh/react-dom@19.1.0/client?external=react"
-pub const HTM_URL: str = "https://esm.sh/htm@3.1.1"
-
-/// The page. React renders into `#root`; until then (or without internet) the text inside it
-/// is what you see.
-pub fn page() -> str {
-    let head = web.Head.new("Trip splitter")
-    head.meta("description", "React and Blood on one page: a trip expense splitter.")
-    head.stylesheet("/style.css")
-    head.import_map("react", REACT_URL)
-    head.import_map("react-dom/client", REACT_DOM_URL)
-    head.import_map("htm", HTM_URL)
-    head.module_script("/app.js")
-    let v = web.View.new<web.NoMsg>()
-    v.div { v =>
-        v.id("root")
-        v.p { v =>
-            v.class("boot")
-            v.text("Loading React from esm.sh… (this example needs internet access for React)")
-        }
-    }
-    web.Document.from_view(move head, v).render()
-}
+/// Relative to the working directory (`make run` starts in web-react/).
+pub const DIST_DIR: str = "frontend/dist"
 
 priv const R_PAGE: u32 = 0u32
-priv const R_STATIC: u32 = 100u32
+priv const R_WASM: u32 = 1u32
+priv const R_ASSET: u32 = 2u32
 
-/// The files served from `static/`. A fixed list, so no request can wander outside the folder.
-pub const STATIC_FILES: [str; 5] = ["style.css", "app.js", "chart.js", "blood-dom.js", "ledger.wasm"]
-
-/// Relative to the working directory (`make run` starts in web-react/).
-pub const STATIC_DIR: str = "static"
+/// Whether `name` is a plain file name: what Vite writes to dist/assets/ (`index-B2x9.js`).
+/// Letters, digits, `-`, `_` and dots, not starting with a dot. No `/`, so a request can't
+/// leave the folder, and no `..`.
+pub fn safe_asset_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.byte(0) == '.' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    !name.contains("..")
+}
 
 pub layer Routes: http.Exchange needs { std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_PAGE)?
-        for i in 0..STATIC_FILES.len() {
-            b.add(.Get, "/${STATIC_FILES[i]}", R_STATIC + i.to_u32())?
-        }
+        b.add(.Get, "/ledger.wasm", R_WASM)?
+        b.add(.Get, "/assets/{file}", R_ASSET)?
     }
 
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let r = meta.route_id
-        if r == R_PAGE {
-            return .Reply(http.Response.text(200, page()).with_content_type("text/html; charset=utf-8"))
-        }
-        // Unmatched requests arrive with `route_id` set to "no route": check both ends.
-        if r >= R_STATIC && (r - R_STATIC).to_u64() < STATIC_FILES.len() {
-            return .Reply(static_file((r - R_STATIC).to_u64()))
+        if r == R_PAGE { return .Reply(dist_file("index.html", "no-cache")) }
+        if r == R_WASM { return .Reply(dist_file("ledger.wasm", "no-cache")) }
+        if r == R_ASSET {
+            let name = req.param(0) ?? ""
+            if !safe_asset_name(name) { return .Reply(http.Response.text(404, "not found\n")) }
+            // Vite puts a content hash in every asset name, so a file never changes under the
+            // same name: browsers may keep it for a year.
+            return .Reply(dist_file("assets/$name", "public, max-age=31536000, immutable"))
         }
         .Reply(http.Response.text(404, "not found\n"))
     }
 }
 
-/// One of `STATIC_FILES`, read from disk on each request; `no-cache` so rebuilds show up.
-priv fn static_file(i: u64) -> http.Response needs { std.sys.Fs } {
-    let name = STATIC_FILES[i]
-    let bytes = std.sys.Fs.read(std.path.join(STATIC_DIR, name)) catch {
-        std.sys.IoError { .. } => return http.Response.text(404, "missing static/$name (did you run `make build`?)\n"),
+/// A file from dist/, read from disk on each request.
+priv fn dist_file(rel: str, cache: str) -> http.Response needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(DIST_DIR, rel)) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "missing $DIST_DIR/$rel (did you run `make build`?)\n"),
     }
-    http.Response.bytes(200, move bytes).with_content_type(web.mime_type(name)).with_header("Cache-Control", "no-cache")
+    http.Response.bytes(200, move bytes).with_content_type(web.mime_type(rel)).with_header("Cache-Control", cache)
 }
 
 /// `blood run server.main [-- PORT]` (default 8080).
@@ -85,10 +68,14 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     }
 }
 
-test "the page has React's import map and the app script" {
-    let p = page()
-    assert p.contains("importmap")
-    assert p.contains(REACT_URL)
-    assert p.contains("/app.js")
-    assert p.contains("id=\"root\"")
+test "asset names: Vite's hashed files pass, anything that could leave the folder doesn't" {
+    assert safe_asset_name("index-B2x9Qz_k.js")
+    assert safe_asset_name("index-Cq1.css")
+    assert !safe_asset_name("")
+    assert !safe_asset_name(".env")
+    assert !safe_asset_name("..")
+    assert !safe_asset_name("a..b.js")
+    assert !safe_asset_name("../server.blood")
+    assert !safe_asset_name("a/b.js")
+    assert !safe_asset_name("a%2Fb.js")
 }

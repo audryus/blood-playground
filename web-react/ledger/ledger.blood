@@ -2,14 +2,14 @@
 ///
 /// This module sits *between* two pieces of React:
 ///
-///     React shell (static/app.js)                 owns the people list, shows "settle up"
+///     React shell (frontend/src/App.jsx)          owns the people list, shows "settle up"
 ///        │  mountWasm("/ledger.wasm", div#ledger, { state: "people=Ana,Bo,Cy&demo=1" })
 ///        │  app.notify(HOST_CUSTOM, 0, "people\nAna\nBo")   ──► notify: Broadcast("people", ..)
 ///        ▼                                         ◄── cmds.port("ledger", summary JSON)
 ///     this island (Blood, wasm)                    owns the expenses, does the maths
-///        │  draws <div id="chart" data-bw-hook-src="/chart.js">
+///        │  draws <div id="chart" data-bw-hook="chart">
 ///        ▼                                         cmds.port("chart", summary JSON) ──►
-///     React chart (static/chart.js)                a React root inside a Blood view
+///     React chart (frontend/src/Chart.jsx)         a React root inside a Blood view
 ///                                                  ◄── ctx.push("pick", "Ana")
 ///
 /// Every change ends in `publish`, which sends the fresh summary to both React parts.

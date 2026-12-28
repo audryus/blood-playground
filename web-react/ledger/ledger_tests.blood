@@ -43,7 +43,7 @@ test "mounting publishes the first summary to the shell and the chart" {
     assert h.ops.count_opcode(web.OP_CMD) >= 2u32
     let page = html(h.state)
     assert page.contains("data-bw-hook=\"chart\"")
-    assert page.contains("data-bw-hook-src=\"/chart.js\"")
+    assert page.contains("data-b-ignore")
     assert page.contains("Train tickets")
 }
 

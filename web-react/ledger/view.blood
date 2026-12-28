@@ -8,12 +8,15 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         v.div { v =>
             v.class("ledger__chart")
             v.h3 { v => v.text("Balances") }
-            // React renders into this element (static/chart.js). Blood draws it empty and never
-            // touches its children, so the two don't fight over the DOM.
+            // React renders into this element (frontend/src/Chart.jsx). Blood draws it empty and,
+            // with `ignore_children`, never touches what's inside, so the two don't fight over
+            // the DOM. `hook("chart")` names a hook the page registered in `window.__bw_hooks`:
+            // the chart is part of the React bundle, so there's no module URL to load.
             v.div { v =>
                 v.id(CHART_ID)
                 v.class("chart-host")
-                v.hook_src("chart", "/chart.js")
+                v.hook("chart")
+                v.ignore_children()
             }
             v.p { v =>
                 v.class("hint")

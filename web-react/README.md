@@ -14,13 +14,13 @@ works next to another frontend framework**, in both directions:
 The two talk only through messages. Neither one touches the other's DOM.
 
 ```
-┌──────────────────────────── React (static/app.js) ───────────────────────────┐
+┌───────────────────────── React (frontend/src/App.jsx) ────────────────────────┐
 │  "Who's on the trip"   (React state)        "Settle up"   (from Blood's JSON)  │
 │                                                                              │
 │   ┌──────────────── Blood island (ledger.wasm), in <div id="ledger"> ───────┐ │
 │   │  Add-expense form, expense list, all the money maths                   │ │
 │   │                                                                        │ │
-│   │   ┌──────── React again (static/chart.js), in <div id="chart"> ──────┐ │ │
+│   │   ┌──── React again (frontend/src/Chart.jsx), in <div id="chart"> ───┐ │ │
 │   │   │  SVG balance chart; click a bar to filter the list               │ │ │
 │   │   └──────────────────────────────────────────────────────────────────┘ │ │
 │   └────────────────────────────────────────────────────────────────────────┘ │
@@ -29,15 +29,22 @@ The two talk only through messages. Neither one touches the other's DOM.
 
 ## Run it
 
-You need Blood 0.0.25 and `wasm-ld` (LLVM's lld) for the wasm build. The browser needs internet
-access, because React comes from the esm.sh CDN (see [No build step](#no-build-step)).
+You need Blood 0.0.25 and `wasm-ld` (LLVM's lld) for the island, and Node with npm for the React
+frontend. The first build runs `npm ci`, which installs what `frontend/package-lock.json` lists
+into `frontend/node_modules/` (about 50 MB, git-ignored). After that, nothing needs internet.
 
 ```sh
-make run            # builds static/ledger.wasm and build/server, serves http://127.0.0.1:8080
+make run            # builds everything, serves http://127.0.0.1:8080 with the Blood server
 make run PORT=9000  # another port
-make test           # 17 tests: the maths, the whole island, the page (no browser)
+make dev            # builds the island, then Vite's dev server on http://localhost:5173
+make test           # 17 Blood tests: the maths, the whole island, the server (no browser)
 make check          # blood check + blood lint
 ```
+
+`make dev` is for working on the React side. Vite serves everything itself, including
+`ledger.wasm` from `frontend/public/`, and reloads the page as you save. The Blood server isn't
+used in dev, because it only serves files. After a change in `ledger/` or `split/`, run `make wasm`
+and reload.
 
 Things to try:
 
@@ -83,44 +90,71 @@ That's the one rule for mixing frameworks: **every element has exactly one owner
 
 - React renders `<div id="ledger">` with **no children**, and never re-renders anything inside it.
   `mountWasm` gives that element to Blood, which draws into it and patches its own nodes.
-- Blood draws `<div id="chart" data-bw-hook="chart" data-bw-hook-src="/chart.js">` with no
-  children. blood-dom patches only nodes it created, so React's `createRoot(el)` can own
-  everything inside.
+- Blood draws `<div id="chart" data-bw-hook="chart" data-b-ignore>` with no children.
+  `v.ignore_children()` writes `data-b-ignore`, which tells blood-dom to diff the element's own
+  attributes but never its children, so React's `createRoot(el)` owns everything inside.
 - When Blood removes the hook element (or the island closes), blood-dom calls the hook's
   `destroyed`, which unmounts the React root. When React unmounts `<Ledger>`, the effect cleanup
   calls `app.close()`, which closes the island and with it the chart's hook.
 
-## No build step
+## The build
 
-There's no npm, no bundler and no JSX compiler. The server writes an **import map** into the page:
+`frontend/` is an ordinary [Vite](https://vite.dev) + React project, the kind
+`npm create vite@latest` makes. The Blood parts plug into it in two places:
 
-```html
-<script type="importmap">{"imports":{
-  "react": "https://esm.sh/react@19.1.0",
-  "react-dom/client": "https://esm.sh/react-dom@19.1.0/client?external=react",
-  "htm": "https://esm.sh/htm@3.1.1"}}</script>
-<script type="module" src="/app.js"></script>
+1. **The island is a file in `public/`.** `make wasm` compiles `ledger/` to
+   `frontend/public/ledger.wasm`. Vite serves `public/` as it is in dev and copies it into `dist/`
+   on build, so `mountWasm("/ledger.wasm", ...)` works in both.
+2. **blood-dom is a module in the bundle.** `frontend/src/vendor/blood-dom.js` is blood-web's
+   browser runtime, copied from the pinned commit (MIT, see `blood-dom.LICENSE`). `Ledger.jsx`
+   imports `mountWasm` from it like any other module.
+
+`npm run build` (or `make frontend`) then writes:
+
+```
+frontend/dist/
+├── index.html                  the page, pointing at the hashed files below
+├── assets/index-<hash>.js      React, the shell, the chart and blood-dom, minified (~256 KB, 81 KB gzipped)
+├── assets/index-<hash>.css     style.css
+└── ledger.wasm                 the Blood island (~220 KB)
 ```
 
-- `import { useState } from "react"` in `app.js` and `chart.js` then works in the browser.
-- `?external=react` makes react-dom use *our* `react` entry, so the shell and the chart share one
-  copy of React. Two copies would break hooks.
-- [`htm`](https://github.com/developit/htm) gives JSX-like tagged templates in plain JS:
-  `` html`<${People} people=${people} />` ``.
+The Blood server serves only these files (see [server](#server)).
 
-The import map is written with blood-web's `Head.import_map`, so the page itself is built in Blood
-(`server/server.blood`, `page()`).
+### The chart is a registered hook
 
-To work offline or in production, you'd bundle React with your usual tool and serve it from
-`static/`. Only `page()` would change.
+blood-dom can load a hook in two ways. With `data-bw-hook-src="/chart.js"` it `import()`s a module
+from that URL. Or the page registers the hook object in `window.__bw_hooks` under its name, and
+blood-dom uses it directly. A bundle has no separate `chart.js` to point at, so `main.jsx` does:
+
+```js
+window.__bw_hooks = { ...(window.__bw_hooks ?? {}), chart: chartHook };
+```
+
+and the Blood view only names it: `v.hook("chart")`. A bonus: the chart uses the bundle's copy of
+React, so there's exactly one React on the page.
+
+A registered hook is mounted *while* blood-dom applies the island's first patch, so `Chart.jsx`
+asks for its data a moment later (`queueMicrotask(() => ctx.push("ready"))`).
+
+Vite prints one warning in dev, "dynamic import cannot be analyzed", pointing at `import(src)`
+in `blood-dom.js`. That's the URL loader from the first way, which this app doesn't use. The
+vendored file is left as it is, so it stays identical to blood-web's.
+
+### Without a bundler
+
+The first version of this example had no build step: an import map pointed `react` at the esm.sh
+CDN, and [`htm`](https://github.com/developit/htm) template strings stood in for JSX. That works
+and is handy for a quick demo, but it needs internet and isn't how React projects usually look.
+It's in this repo's git history (commit `7e0ccd9`).
 
 ## The code
 
 ```
 web-react/
 ├── workspace.blood        members: split, ledger, server; capability grants for pkg/http
-├── package.lock           pinned dependencies (blood-web at one commit, pkg/http, ...)
-├── Makefile               run / build / test / check / clean
+├── package.lock           pinned Blood dependencies (blood-web at one commit, pkg/http, ...)
+├── Makefile               run / dev / build / test / check / clean
 ├── split/                 pure maths, no web, no capabilities
 │   ├── money.blood        parse_money("1,234.5") → 123450 cents; format_money / format_signed
 │   ├── trip.blood         Expense, shares(), summary(), settle()
@@ -131,13 +165,21 @@ web-react/
 │   ├── app.blood          the bw_* exports blood-dom calls (boilerplate)
 │   └── ledger_tests.blood the island driven headlessly with web.IslandHost
 ├── server/
-│   └── server.blood       the page (import map) and the static files, on pkg/http
-└── static/
-    ├── app.js             the React shell
-    ├── chart.js           the React chart, as a blood-web hook module
-    ├── style.css
-    ├── blood-dom.js       blood-web's browser runtime (copied, MIT, see blood-dom.LICENSE)
-    └── ledger.wasm        built by `make build` (git-ignored)
+│   └── server.blood       serves frontend/dist/ on pkg/http
+└── frontend/              a Vite + React project
+    ├── package.json       react, react-dom; vite and @vitejs/plugin-react for the build
+    ├── package-lock.json  exact versions, used by `npm ci`
+    ├── vite.config.js
+    ├── index.html         Vite's entry page
+    ├── public/            ledger.wasm lands here (`make wasm`, git-ignored)
+    └── src/
+        ├── main.jsx       registers the chart hook, renders <App>
+        ├── App.jsx        the shell: people, "Settle up", the layout
+        ├── Ledger.jsx     the Blood island as a React component
+        ├── Chart.jsx      the balance chart, as a blood-web hook object
+        ├── money.js       cents → "1,234.56"
+        ├── style.css
+        └── vendor/        blood-dom.js + its LICENSE, copied from blood-web
 ```
 
 ### split: the maths
@@ -174,8 +216,17 @@ it, so the browser gets a brand-new, empty form.
 
 ### server
 
-A few lines of routing on `pkg/http`. `/` is the page, and five fixed paths are the static
-files. Anything else is a 404. The fixed list means a request can't reach outside `static/`.
+Three routes on `pkg/http`, all reading from `frontend/dist/`:
+
+| Route | File | Cache |
+|---|---|---|
+| `GET /` | `index.html` | `no-cache` |
+| `GET /ledger.wasm` | `ledger.wasm` | `no-cache` |
+| `GET /assets/{file}` | `assets/<file>` | a year, `immutable`: Vite puts a content hash in every name |
+
+`{file}` is checked by `safe_asset_name` before it touches the disk: letters, digits, `-`, `_` and
+dots only, no leading dot, no `..`. So `/assets/../../server/server.blood` and `/assets/.env` are
+404s. Anything else is a 404 too.
 
 ## Tests
 
@@ -186,10 +237,11 @@ files. Anything else is a 404. The fixed list means a request can't reach outsid
 - **ledger (9):** the island runs headlessly with `web.IslandHost`. The tests deliver real form
   payloads and host events and look at the state, the rendered HTML, and the commands sent (for
   example, that adding an expense sends exactly two `port` commands, to React and to the chart).
-- **server (1):** the page has the import map and the app script.
+- **server (1):** which asset names are accepted, including path-traversal attempts.
 
-What the tests can't see is the JavaScript. I checked that by hand in Chrome: adding people,
-adding and removing expenses, a bad amount, picking a bar, and "Show all".
+What the tests can't see is the JavaScript. I checked that by hand in Chrome, on both the Blood
+server and `make dev`: adding people, adding and removing expenses, a bad amount, picking a bar,
+"Show all", and a hot reload that keeps the island running.
 
 ## Limits
 
@@ -197,5 +249,5 @@ adding and removing expenses, a bad amount, picking a bar, and "Show all".
   `server/package.blood`, and its API may change.
 - **Everything lives in the tab.** Reloading starts over. Saving the trip would be a `storage_set`
   command from the island (see web-spa, which saves the nickname that way) or a POST to the server.
-- **React comes from esm.sh**, so it needs internet. See [No build step](#no-build-step).
+- **The first build needs npm** to download React and Vite. After that it works offline.
 - The chart is a plain SVG, deliberately. A charting library would work the same way inside the hook.
