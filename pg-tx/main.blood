@@ -1,0 +1,85 @@
+/// Starts the server: `DATABASE_URL=postgres://... blood run [-- PORT]` (default 8090).
+///
+/// `main` is where everything is wired, inside out:
+/// - `std.sys.Host` and `PoolTasks`: real sockets and clock, and threads for the workers;
+/// - `Db.Postgres`: the connection pool, the one shared thing;
+/// - `Workers` + a `WorkerPool`: the threads that run the routes;
+/// - `Routes`: the route table, on the reactor thread.
+namespace pgtx
+
+/// Why the server could not start.
+pub struct Startup { pub why: str }
+
+/// How many worker threads run requests (each holds at most one connection at a time).
+priv const WORKERS: u64 = 4
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = try start()
+        if r is .Err(Startup { why }) {
+            std.sys.Stdio.eprintln("pg-tx: $why")
+            return 1
+        }
+    }
+    0
+}
+
+/// Reads the configuration, makes the pool, serves, and on the way out closes the pooled
+/// connections.
+priv fn start() needs { std.sys.Host, std.tasks.Tasks } fails { Startup } {
+    let url = std.sys.Env.var("DATABASE_URL") ?? ""
+    if url.is_empty() { fail Startup { why: "set DATABASE_URL (postgres://user:password@host/db)" } }
+    let config = pg.Config.from_url(url) catch { e => fail Startup { why: "bad DATABASE_URL: $e" } }
+    let args = std.os.args()
+    let port: u16 = if args.len() > 0 { (std.num.parse_u64(args[0]) ?? 8090).to_u16() } else { 8090 }
+
+    let conns = new_pool() catch { e => fail Startup { why: "pool: $e" } }
+    let served = try serve(config, conns, port)
+    close_all(move conns)
+    if served is .Err(e) { fail e }
+}
+
+/// Everything that uses the pool. (It takes `conns` as a parameter because a layer may only
+/// borrow a lock that its caller lent it, not a local of the same function.)
+priv fn serve(config: pg.Config, conns: std.sync.Mutex<pool.Pool<pg.Conn>>, port: u16) needs { std.sys.Host, std.tasks.Tasks } fails { Startup } {
+    provide { Db.Postgres(config, conns) } {
+        // One connection to create the tables: a failure here is a bad URL or password.
+        within { mut c => setup(mut c)? } catch {
+            Busy {} => fail Startup { why: "pool full at startup" },
+            e => fail Startup { why: "cannot reach the database: $e" },
+        }
+        provide { http.SseHub.None, Workers } {
+            let workers = http.WorkerPool.new(http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 64 },
+                workers: WORKERS,
+            }) catch { e => fail Startup { why: "worker pool: ${e.requested} workers, at most ${e.limit}" } }
+            defer workers.release()
+            scope {
+                let t = fork { workers.run() }
+                let served = try serve_http(workers, port)
+                // Stop the workers and wait for them, whatever way the server stopped.
+                workers.close()
+                t.join_ok()
+                if served is .Err(e) { fail e }
+            }
+        }
+    }
+}
+
+/// The HTTP server itself, until it stops.
+priv fn serve_http(workers: http.WorkerPool, port: u16) needs { Db, http.SseHub, std.sys.Host } fails { Startup } {
+    provide { Routes, http.WorkerLane.FromPool(workers), http.Ticker.None, http.PipeLane.None } {
+        std.sys.Stdio.eprintln("pg-tx on http://127.0.0.1:$port ($POOL_SIZE connections, $WORKERS workers)")
+        http.serve_exchange(port) catch {
+            std.sys.IoError { path, kind } => fail Startup { why: "serve: $kind $path" },
+            e => fail Startup { why: "routes: $e" },
+        }
+    }
+}
+
+/// Closes every idle connection. (A connection is linear: forgetting one does not compile.)
+priv fn close_all(move conns: std.sync.Mutex<pool.Pool<pg.Conn>>) needs { std.sys.Net, std.sys.Poll } {
+    let p = conns.into_inner()
+    p.close().drain_with { move c => c.close() }
+    p.into_idle().drain_with { move c => c.close() }
+}

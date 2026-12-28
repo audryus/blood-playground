@@ -1,0 +1,99 @@
+/// The database: a pool of Postgres connections, and `within`, which runs some work in one
+/// transaction on one of them.
+///
+/// This is the Go version's `TxManager.Within` + `Database.Acquire`, in Blood:
+///
+/// ```blood
+/// let id = within { mut c => transfer(mut c, t)? }?
+/// ```
+///
+/// - `within` borrows a connection from the pool (or opens a new one),
+/// - runs `BEGIN`, then the block, then `COMMIT`,
+/// - and if the block fails, runs `ROLLBACK` and passes the block's failure on,
+/// - then gives the connection back to the pool (or closes it, if it is broken).
+///
+/// In Go the transaction travels in the `ctx`. Here it is simply the `mut c: pg.Conn` the block
+/// receives: whatever gets that connection runs inside the transaction, and nothing else can.
+namespace pgtx
+
+/// The pool is full: every connection is in use. The route answers 503.
+@derive(Copy)
+pub struct Busy {}
+
+/// A connection borrowed from the pool, and the ticket that gives it back.
+///
+/// Both are *linear*: the compiler refuses any path that forgets to give them back. That is
+/// Blood's version of `defer pool.Release()`, checked at compile time.
+pub linear struct Lease {
+    pub conn: pg.Conn,
+    priv ticket: pool.LeaseTicket,
+}
+
+/// The pool, as a service: any handler with `needs { Db }` can borrow a connection.
+///
+/// `shareable` because the requests run on several worker threads at once.
+pub shareable service Db {
+    /// A connection: an idle one from the pool, or a new one when there is none and the pool is
+    /// not full yet.
+    fn acquire() -> Lease fails { Busy, pg.Error }
+    /// Gives the connection back. A broken one (closed, or stuck in a transaction) is closed
+    /// instead of pooled.
+    fn release(move lease: Lease)
+}
+
+/// How many connections the pool may hold at most.
+pub const POOL_SIZE: u64 = 4
+
+/// Idle connections older than this are closed (5 minutes, in nanoseconds).
+priv const IDLE_TTL_NS: u64 = 300_000_000_000
+
+/// A new, empty pool behind a lock. Connections are opened on demand, up to `POOL_SIZE`.
+pub fn new_pool() -> std.sync.Mutex<pool.Pool<pg.Conn>> fails { pool.Error } {
+    let p = pool.Pool.new<pg.Conn>(pool.Config { max_size: POOL_SIZE, idle_ttl_ns: IDLE_TTL_NS })?
+    std.sync.Mutex.new(move p)
+}
+
+/// `Db` on a real Postgres, reached with `config`.
+pub layer Db.Postgres(config: pg.Config, conns: std.sync.Mutex<pool.Pool<pg.Conn>>): Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+
+    fn acquire() -> Lease fails { Busy, pg.Error } {
+        let now = std.sys.Clock.now()
+        // Only the bookkeeping happens under the lock; connecting happens outside it.
+        let got = conns.with { mut p => try p.acquire(now) }
+        let .Ok(outcome) = got else { fail Busy {} }
+        match move outcome {
+            .Reused { value, ticket } => Lease { conn: value, ticket: ticket },
+            .Create { ticket } => {
+                let opened = try pg.connect(config)
+                match move opened {
+                    .Ok(conn) => Lease { conn: conn, ticket: ticket },
+                    .Err(e) => {
+                        // Free the slot we reserved, or the pool shrinks for good.
+                        conns.with { mut p => p.discard(move ticket) }
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+
+    fn release(move lease: Lease) {
+        let Lease { conn, ticket } = lease
+        let healthy = !conn.is_closed() && conn.tx_status() is .Idle
+        let now = std.sys.Clock.now()
+        let rejected = conns.with { mut p => p.release_if_healthy(move ticket, move conn, healthy, now) }
+        // The pool refuses a broken connection and hands it back to us, to close.
+        match move rejected {
+            .Some(bad) => bad.close(),
+            .None => {}
+        }
+    }
+}
+
+/// Runs `body` in one transaction, on a connection from the pool: `COMMIT` if it returns,
+/// `ROLLBACK` if it fails (and its failure is passed on). The connection always goes back.
+pub fn within<T>(body: |mut pg.Conn| -> T from { body } fails E) -> T needs { Db, std.sys.Net, std.sys.Poll } fails { Busy, pg.Error, E } {
+    let lease = Db.acquire()?
+    defer Db.release(move lease)
+    lease.conn.tx(body)?
+}

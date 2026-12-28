@@ -1,0 +1,77 @@
+/// The HTTP side: four routes, each one transaction.
+///
+/// | Method | Path         | What                                                  |
+/// |--------|--------------|-------------------------------------------------------|
+/// | GET    | `/accounts`  | every account and its balance                         |
+/// | GET    | `/transfers` | the transfers that went through                       |
+/// | POST   | `/transfer`  | `{"from":"alice","to":"bob","amount":2500}`          |
+/// | POST   | `/reset`     | back to alice 100.00, bob 50.00, carol 0.00           |
+///
+/// The routes are declared with `.Worker {}`: `pkg/http` runs them on worker threads, because a
+/// query blocks until Postgres answers and the reactor thread must stay free for other
+/// connections. So several requests run at once, each with its own pooled connection.
+namespace pgtx
+
+priv const R_ACCOUNTS: u32 = 0
+priv const R_TRANSFERS: u32 = 1
+priv const R_TRANSFER: u32 = 2
+priv const R_RESET: u32 = 3
+
+/// The route table, and the reactor-side handler.
+pub layer Routes: http.Exchange needs { Db, std.sys.Net, std.sys.Poll } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/accounts", R_ACCOUNTS, .Worker {})?
+        b.add_with_plan(.Get, "/transfers", R_TRANSFERS, .Worker {})?
+        b.add_with_plan(.Post, "/transfer", R_TRANSFER, .Worker {})?
+        b.add_with_plan(.Post, "/reset", R_RESET, .Worker {})?
+    }
+
+    // Worker routes only land here when no worker pool is wired (`WorkerLane.None`), and
+    // unknown paths always do.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(answer(meta.route_id, req))
+    }
+}
+
+/// The same handler, on the worker threads.
+pub layer Workers: http.WorkerHandler needs { Db, std.sys.Net, std.sys.Poll } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(answer(meta.route_id, req))
+    }
+}
+
+/// One request, start to end. Each failure becomes a status code here, in one place, the way
+/// an error middleware would do it in Go.
+priv fn answer(route: u32, req: http.Request) -> http.Response needs { Db, std.sys.Net, std.sys.Poll } {
+    run_route(route, req) catch {
+        Busy {} => http.Response.error_json(503, "busy", "every database connection is in use, try again"),
+        NoAccount { name } => http.Response.error_json(404, "no_account", "no account is called '$name': nothing was moved"),
+        BadTransfer { why } => http.Response.error_json(400, "bad_transfer", why),
+        http.Answered { answer } => answer,
+        pg.Error.Server(s) if s.is_check() => http.Response.error_json(409, "not_enough_money", "not enough money: nothing was moved"),
+        e => http.Response.error_json(500, "database", "$e"),
+    }
+}
+
+/// The route's work. Each route is one `within { ... }`: one connection, one transaction.
+priv fn run_route(route: u32, req: http.Request) -> http.Response needs { Db, std.sys.Net, std.sys.Poll } fails { Busy, pg.Error, NoAccount, BadTransfer, http.Answered } {
+    if route == R_ACCOUNTS {
+        let list = within { mut c => accounts(mut c)? }?
+        return http.Response.json(200, list)
+    }
+    if route == R_TRANSFERS {
+        let list = within { mut c => transfers(mut c)? }?
+        return http.Response.json(200, list)
+    }
+    if route == R_TRANSFER {
+        // A body that is not a Transfer fails with `http.Answered` (a ready 422 answer).
+        let t: Transfer = req.json()?
+        let id = within { mut c => transfer(mut c, t)? }?
+        return http.Response.json(200, Logged { id: id, from: t.from.clone(), to: t.to.clone(), amount: t.amount })
+    }
+    if route == R_RESET {
+        within { mut c => reset(mut c)? }?
+        return http.Response.status(204)
+    }
+    http.Response.error_json(404, "not_found", "try GET /accounts")
+}

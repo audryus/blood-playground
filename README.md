@@ -19,6 +19,7 @@ its own project. Nothing here is production code.
 | [`web-ssr/`](web-ssr) | A live auction rendered on the server with [blood-web](https://github.com/anomalyco/blood-web): bids pushed to every browser over SSE, a countdown island in wasm | Pages work without JavaScript; with it, bids and the clock update live |
 | [`web-spa/`](web-spa) | A shared pixel wall as a single-page app: the whole UI is a Blood island in wasm, with client-side routing | Paints travel over a WebSocket, presence and the feed over SSE |
 | [`web-react/`](web-react) | A trip expense splitter mixing React and Blood: a Blood island inside React, and a React chart inside the island | The two frameworks share a page and talk only through messages |
+| [`pg-tx/`](pg-tx) | A small bank over HTTP on Postgres: a connection pool, and one transaction per request that commits or rolls back | A failed transfer undoes its first statements; leaking a connection does not compile |
 
 The numbers come from one machine (Ryzen 5 8500G, RX 9070 XT, Linux 7.3, Hyprland), on
 2026-12-25. The benchmark READMEs give the method and the full tables, and `ui-bench`,
@@ -43,9 +44,10 @@ blood test         # run its tests
 blood check        # type-check without running
 ```
 
-`iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/` and the three `web-*` projects also have a Makefile (`make run`, `make test`, `make build`).
+`iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/`, the three `web-*` projects and `pg-tx/` also have a Makefile (`make run`, `make test`, `make build`).
 The `web-*` projects pin blood-web to one commit. The benchmarks were measured on 0.0.23; their READMEs say so.
 `life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`), and `web-react/` also needs Node and npm.
+`pg-tx/` needs a Postgres to talk to: set `DATABASE_URL` (see its `.env.example`).
 The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood
 Browser and Zen. See their READMEs.

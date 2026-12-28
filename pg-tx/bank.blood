@@ -1,0 +1,126 @@
+/// The business logic: accounts and transfers between them.
+///
+/// Every function takes the connection as `mut c: pg.Conn`. It does not know or care whether
+/// that connection is inside a transaction: the caller decides, with `within { mut c => ... }`.
+/// That is the same split as the Go version, where services take the `ctx` that may carry a tx.
+///
+/// The tables live in their own schema, `blood_poc`, so they stay out of the way of anything
+/// else in the database.
+namespace pgtx
+
+/// One account and what is in it, in cents.
+@derive(std.Json)
+pub struct Account {
+    pub name: str,
+    pub balance: i64,
+}
+
+/// A transfer someone asked for (the JSON body of `POST /transfer`).
+@derive(std.Json)
+pub struct Transfer {
+    pub from: str,
+    pub to: str,
+    pub amount: i64,
+}
+
+/// A transfer that went through, as the log keeps it.
+@derive(std.Json)
+pub struct Logged {
+    pub id: i64,
+    pub from: str,
+    pub to: str,
+    pub amount: i64,
+}
+
+/// No account has that name.
+pub struct NoAccount { pub name: str }
+
+/// The amount is zero or negative, or both sides are the same account.
+pub struct BadTransfer { pub why: str }
+
+/// Creates the schema and tables if they are not there yet. The `CHECK` is what refuses an
+/// overdraft: Postgres fails the `UPDATE`, and the whole transaction rolls back.
+pub fn setup(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = c.simple_query("CREATE SCHEMA IF NOT EXISTS blood_poc")?
+    let _ = c.simple_query("""
+        CREATE TABLE IF NOT EXISTS blood_poc.accounts (
+            name    text PRIMARY KEY,
+            balance bigint NOT NULL CHECK (balance >= 0)
+        )
+        """)?
+    let _ = c.simple_query("""
+        CREATE TABLE IF NOT EXISTS blood_poc.transfers (
+            id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            src     text NOT NULL,
+            dst     text NOT NULL,
+            amount  bigint NOT NULL
+        )
+        """)?
+}
+
+/// Empties both tables and opens three accounts.
+pub fn reset(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = c.simple_query("TRUNCATE blood_poc.transfers, blood_poc.accounts")?
+    let _ = c.simple_query("INSERT INTO blood_poc.accounts VALUES ('alice', 10000), ('bob', 5000), ('carol', 0)")?
+}
+
+/// Every account, by name.
+pub fn accounts(mut c: pg.Conn) -> Vec<Account> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let r = c.query("SELECT name, balance FROM blood_poc.accounts ORDER BY name", [], 0, .None)?
+    let out: Vec<Account> = []
+    for i in 0..r.rows.len() {
+        out.push(Account { name: cell(r, i, 0), balance: cell_i64(r, i, 1)? })
+    }
+    out
+}
+
+/// The transfers that went through, newest first.
+pub fn transfers(mut c: pg.Conn) -> Vec<Logged> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let r = c.query("SELECT id, src, dst, amount FROM blood_poc.transfers ORDER BY id DESC", [], 0, .None)?
+    let out: Vec<Logged> = []
+    for i in 0..r.rows.len() {
+        out.push(Logged { id: cell_i64(r, i, 0)?, from: cell(r, i, 1), to: cell(r, i, 2), amount: cell_i64(r, i, 3)? })
+    }
+    out
+}
+
+/// Moves `t.amount` from one account to another, in three statements:
+///
+/// 1. write the transfer to the log,
+/// 2. take the money out of `t.from`,
+/// 3. put it in `t.to`.
+///
+/// If any step fails, this fails, and `within` rolls back the steps before it. Send money to
+/// an account that does not exist, and steps 1 and 2 have already run when step 3 finds no
+/// one to pay: after the rollback, the log has no such transfer and `t.from` has its money.
+///
+/// Returns the new log entry's id.
+pub fn transfer(mut c: pg.Conn, t: Transfer) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NoAccount, BadTransfer } {
+    if t.amount <= 0 { fail BadTransfer { why: "the amount must be more than zero" } }
+    if t.from == t.to { fail BadTransfer { why: "an account cannot pay itself" } }
+    let amount = "${t.amount}"
+
+    let logged = c.query(
+        "INSERT INTO blood_poc.transfers (src, dst, amount) VALUES ($$1, $$2, $$3::bigint) RETURNING id",
+        [pg.Param.text(t.from), pg.Param.text(t.to), pg.Param.text(amount)], 0, .None)?
+    let out = c.exec(
+        "UPDATE blood_poc.accounts SET balance = balance - $$2::bigint WHERE name = $$1",
+        [pg.Param.text(t.from), pg.Param.text(amount)], 0, .None)?
+    if out == 0 { fail NoAccount { name: t.from.clone() } }
+    let inn = c.exec(
+        "UPDATE blood_poc.accounts SET balance = balance + $$2::bigint WHERE name = $$1",
+        [pg.Param.text(t.to), pg.Param.text(amount)], 0, .None)?
+    if inn == 0 { fail NoAccount { name: t.to.clone() } }
+    cell_i64(logged, 0, 0)?
+}
+
+/// A cell as text ("" for NULL). Postgres sends every value as text here.
+priv fn cell(r: pg.QueryResult, row: u64, col: u64) -> str {
+    let v = r.rows[row][col]
+    if v is .Some(bytes) { std.text.from_utf8_slice(bytes) ?? "" } else { "" }
+}
+
+/// A cell as a number.
+priv fn cell_i64(r: pg.QueryResult, row: u64, col: u64) -> i64 fails { pg.Error } {
+    std.num.parse_i64(cell(r, row, col)) ?? fail pg.Error.Codec("not a number")
+}

@@ -1,0 +1,102 @@
+/// Tests against a real Postgres, like the Go version's: they run only when `DATABASE_URL` is
+/// set, and pass without doing anything otherwise. They reset the `blood_poc` tables.
+///
+/// They use one plain connection and `c.tx { ... }`, the same transaction `within` runs, minus
+/// the pool (a block cannot pick up a service from the function it is passed to, so a helper
+/// cannot `provide { Db }` for the test's own code).
+namespace pgtx
+
+test "a transfer that succeeds is committed" {
+    provide { std.sys.Host } {
+        let .Some(c) = test_conn()? else { return }
+        defer c.close()
+        c.tx { mut c => reset(mut c)? }?
+        let id = c.tx { mut c => transfer(mut c, Transfer { from: "alice", to: "bob", amount: 2500 })? }?
+        assert id > 0
+        let list = accounts(mut c)?
+        assert balance_of(list, "alice") == 7500
+        assert balance_of(list, "bob") == 7500
+    }
+}
+
+test "a transfer to a missing account rolls back what it already did" {
+    provide { std.sys.Host } {
+        let .Some(c) = test_conn()? else { return }
+        defer c.close()
+        c.tx { mut c => reset(mut c)? }?
+        // The log row and alice's debit are written before the credit finds no 'zed'.
+        // `catch` gives the value of the whole `try`, so the success side says what it means.
+        let missing = try {
+            let _ = c.tx { mut c => transfer(mut c, Transfer { from: "alice", to: "zed", amount: 1000 })? }?
+            ""
+        } catch {
+            NoAccount { name } => name,
+            _ => ?,
+        }
+        assert missing == "zed"
+        assert balance_of(accounts(mut c)?, "alice") == 10000
+        assert transfers(mut c)?.is_empty()
+        // The rollback left the connection clean, ready for the pool.
+        assert c.tx_status() is .Idle
+    }
+}
+
+test "an overdraft is refused by the CHECK constraint" {
+    provide { std.sys.Host } {
+        let .Some(c) = test_conn()? else { return }
+        defer c.close()
+        c.tx { mut c => reset(mut c)? }?
+        let refused = try {
+            let _ = c.tx { mut c => transfer(mut c, Transfer { from: "carol", to: "bob", amount: 1 })? }?
+            false
+        } catch {
+            pg.Error.Server(s) => s.is_check(),
+            _ => ?,
+        }
+        assert refused
+        assert balance_of(accounts(mut c)?, "bob") == 5000
+        assert transfers(mut c)?.is_empty()
+    }
+}
+
+test "a bad transfer fails before touching the database" {
+    provide { std.sys.Host } {
+        let .Some(c) = test_conn()? else { return }
+        defer c.close()
+        let zero = try {
+            let _ = c.tx { mut c => transfer(mut c, Transfer { from: "alice", to: "bob", amount: 0 })? }?
+            false
+        } catch {
+            BadTransfer { .. } => true,
+            _ => ?,
+        }
+        assert zero
+    }
+}
+
+/// A connection to `DATABASE_URL`, holding the test lock, with the tables in place, or `.None` when it is not set.
+priv fn test_conn() -> Option<pg.Conn> needs { std.sys.Host } fails { pg.Error } {
+    let url = std.sys.Env.var("DATABASE_URL") ?? ""
+    if url.is_empty() { return .None }
+    let c = pg.connect(pg.Config.from_url(url)?)?
+    let ready = try ready_for_test(mut c)
+    if ready is .Err(e) {
+        c.close()
+        fail e
+    }
+    .Some(c)
+}
+
+/// The tables, and a lock that makes the tests take turns: they run in parallel, and they all
+/// reset the same tables. The lock goes away when the connection closes.
+priv fn ready_for_test(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = c.simple_query("SELECT pg_advisory_lock(4242)")?
+    setup(mut c)?
+}
+
+priv fn balance_of(list: [Account], name: str) -> i64 {
+    for a in list {
+        if a.name == name { return a.balance }
+    }
+    -1
+}

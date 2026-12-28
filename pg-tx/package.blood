@@ -1,0 +1,20 @@
+/// A Postgres pool with one transaction per request: commit when the handler succeeds,
+/// rollback when it fails.
+Package {
+    name: "pgtx"
+    version: "0.1.0"
+    entry: "pgtx.main"
+    deps: [
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // The lines `blood pkg add pg` / `blood pkg add http` print: what their own deps may touch.
+    grants: [
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+    // `std.sys.Host` (real sockets, clock, env...) needs all of these to be provided in main.
+    caps: [.Clock, .Fs, .Net, .Random, .Process, .Scheduler, .Stdio, .Env, .Tty]
+}
