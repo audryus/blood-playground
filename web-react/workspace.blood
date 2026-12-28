@@ -1,0 +1,18 @@
+/// Trip splitter: React and Blood on one page, each embedded in the other.
+///
+/// Three packages:
+/// - `split`: the money rules (shares, balances, who pays whom). Pure Blood, no caps.
+/// - `ledger`: a blood-web island compiled to WebAssembly. It owns the expenses and does the
+///   math; React mounts it with blood-dom.js's `mountWasm`. Inside it, a React chart is mounted
+///   through a blood-web hook.
+/// - `server`: a small `pkg/http` server for the page, the scripts and the wasm.
+Workspace {
+    members: ["split", "ledger", "server"]
+    // pkg/http reaches a few packages that need host access; these grants are the lines
+    // `blood pkg add http` prints. They are rooted at our direct dep, `http`, in `server`.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

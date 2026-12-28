@@ -1,0 +1,182 @@
+/// The ledger island: expenses in, balances out.
+///
+/// This module sits *between* two pieces of React:
+///
+///     React shell (static/app.js)                 owns the people list, shows "settle up"
+///        │  mountWasm("/ledger.wasm", div#ledger, { state: "people=Ana,Bo,Cy&demo=1" })
+///        │  app.notify(HOST_CUSTOM, 0, "people\nAna\nBo")   ──► notify: Broadcast("people", ..)
+///        ▼                                         ◄── cmds.port("ledger", summary JSON)
+///     this island (Blood, wasm)                    owns the expenses, does the maths
+///        │  draws <div id="chart" data-bw-hook-src="/chart.js">
+///        ▼                                         cmds.port("chart", summary JSON) ──►
+///     React chart (static/chart.js)                a React root inside a Blood view
+///                                                  ◄── ctx.push("pick", "Ana")
+///
+/// Every change ends in `publish`, which sends the fresh summary to both React parts.
+namespace ledger
+
+// ── State ────────────────────────────────────────────────────────────────────
+
+pub struct State {
+    /// Names, in the shell's order. The shell owns this list; we get a copy on every change.
+    pub people: Vec<str>
+    pub expenses: Vec<split.Expense>
+    pub next_id: u64
+    /// The form's last error ("" when none).
+    pub error: str
+    /// Bumped after a successful add: the form gets a new key, so the browser draws a fresh,
+    /// empty one (the inputs are uncontrolled; we read them all on submit).
+    pub form_gen: u64
+    /// A name picked in the chart: the list shows only that person's expenses. "" for all.
+    pub focus: str
+}
+
+/// The element ids the two `cmds.port` targets use.
+/// `SHELL_ID` is the div React mounted us into; `CHART_ID` is the hook element we draw.
+pub const SHELL_ID: str = "ledger"
+pub const CHART_ID: str = "chart"
+
+/// Reads `people=Ana,Bo,Cy&demo=1`, the state string the shell passes to `mountWasm`.
+/// With `demo=1` a few expenses are filled in, so there's something to look at.
+pub fn State.open(init: str) -> State {
+    let form = web.form_parse(init)
+    let people = parse_people((form.get("people") ?? "").replace(",", "\n"))
+    let s = State { people, expenses: [], next_id: 1, error: "", form_gen: 0, focus: "" }
+    if form.get("demo") == .Some("1") && s.people.len() >= 3 { seed(mut s) }
+    s
+}
+
+/// Names from a newline-separated list; invalid and repeated names are skipped.
+pub fn parse_people(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if split.valid_name(line) && !out.contains(line) { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn add_expense(mut s: State, what: str, cents: u64, payer: str, move among: Vec<str>) {
+    s.expenses.push(split.Expense { id: s.next_id, what: what.clone(), cents, payer: payer.clone(), among })
+    s.next_id += 1
+}
+
+priv fn seed(mut s: State) {
+    let a = s.people[0].clone()
+    let b = s.people[1].clone()
+    let c = s.people[2].clone()
+    add_expense(mut s, "Groceries", 5430, a, move s.people.clone())
+    add_expense(mut s, "Train tickets", 9000, b, move s.people.clone())
+    add_expense(mut s, "Museum", 2400, c, move [a.clone(), c.clone()])
+}
+
+// ── Messages ─────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    /// The add form was submitted (its fields arrive url-encoded in the event).
+    Add
+    /// The ✕ on an expense.
+    Remove(u64)
+    /// "Show everyone" under a focused list.
+    ShowAll
+}
+
+// ── Reducers ─────────────────────────────────────────────────────────────────
+
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    // The shell listens already: give it the first numbers. The chart asks for its own
+    // once its module has loaded ("ready" in `notify`).
+    publish(s, mut cmds)
+}
+
+/// Sends the summary to the React shell and to the React chart.
+pub fn publish(s: State, mut cmds: web.Cmds<Msg>) {
+    let json = std.json.encode(split.summary(s.people, s.expenses))
+    cmds.port(SHELL_ID, json)
+    cmds.port(CHART_ID, chart_message(s, json))
+}
+
+/// The chart also needs to know which bar is picked: `<focus>\n<summary json>`.
+pub fn chart_message(s: State, json: str) -> str {
+    "${s.focus}\n$json"
+}
+
+/// Reads the submitted form: `what`, `amount`, `payer`, and one `among` per ticked box.
+/// Returns the problem to show, or "" when the expense was added.
+priv fn try_add(mut s: State, body: str) -> str {
+    let form = web.form_parse(body)
+    let what = (form.get("what") ?? "").trim()
+    if what.is_empty() { return "What was it for?" }
+    if what.len() > 60 { return "Keep the description under 60 characters." }
+    let .Some(cents) = split.parse_money(form.get("amount") ?? "") else {
+        return "The amount should look like 12 or 12.50."
+    }
+    let payer = form.get("payer") ?? ""
+    if !s.people.contains(payer) { return "Pick who paid." }
+    let among: Vec<str> = []
+    for p in form.items {
+        if p.key == "among" && s.people.contains(p.val) && !among.contains(p.val) { among.push(p.val.clone()) }
+    }
+    if among.is_empty() { return "Tick at least one person to share it." }
+    add_expense(mut s, what, cents, payer, move among)
+    ""
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Add => {
+            s.error = try_add(mut s, ev.value)
+            if s.error.is_empty() {
+                s.form_gen += 1
+                publish(s, mut cmds)
+            }
+            true
+        }
+        .Remove(id) => {
+            let kept: Vec<split.Expense> = []
+            for e in s.expenses {
+                if e.id != id { kept.push(e.clone()) }
+            }
+            if kept.len() == s.expenses.len() { return false }
+            s.expenses = kept
+            publish(s, mut cmds)
+            true
+        }
+        .ShowAll => {
+            if s.focus.is_empty() { return false }
+            s.focus = ""
+            publish(s, mut cmds)
+            true
+        }
+    }
+}
+
+/// Messages from outside the island: the shell's people list (`HOST_CUSTOM`, which blood-web
+/// decodes as `Broadcast(topic, data)`), and the chart hook's pushes (`Port`).
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .Broadcast(m) if m.topic == "people" => {
+            let next = parse_people(m.data)
+            if next == s.people { return false }
+            s.people = next
+            if !s.focus.is_empty() && !s.people.contains(s.focus) { s.focus = "" }
+            publish(s, mut cmds)
+            true
+        }
+        .Port(p) if p.id == CHART_ID => {
+            if p.event == "ready" {
+                // The chart's module just loaded: send it the current numbers.
+                cmds.port(CHART_ID, chart_message(s, std.json.encode(split.summary(s.people, s.expenses))))
+                return false
+            }
+            if p.event == "pick" {
+                // Clicking the picked bar again shows everyone.
+                s.focus = if p.data == s.focus { "" } else { p.data.clone() }
+                publish(s, mut cmds)
+                return true
+            }
+            false
+        }
+        _ => false,
+    }
+}

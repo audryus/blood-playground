@@ -1,0 +1,78 @@
+/// The money rules.
+namespace split
+
+test "money parses the way people type it" {
+    assert parse_money("12") == .Some(1200u64)
+    assert parse_money(" 12.5 ") == .Some(1250u64)
+    assert parse_money("12.05") == .Some(1205u64)
+    assert parse_money("1,234.50") == .Some(123450u64)
+    assert parse_money(".75") == .Some(75u64)
+    assert parse_money("0").is_none()
+    assert parse_money("1.234").is_none()
+    assert parse_money("1.2.3").is_none()
+    assert parse_money("-5").is_none()
+    assert parse_money("abc").is_none()
+    assert parse_money("").is_none()
+    assert parse_money("99999999999999999999").is_none()
+}
+
+test "money prints with two decimals and grouping" {
+    assert format_money(5) == "0.05"
+    assert format_money(1250) == "12.50"
+    assert format_money(123456789) == "1,234,567.89"
+    assert format_signed(-300) == "-3.00"
+    assert format_signed(1) == "+0.01"
+    assert format_signed(0) == "0.00"
+}
+
+test "shares add up to the exact total" {
+    assert shares(1000, 3) == [334u64, 333u64, 333u64]
+    assert shares(1, 2) == [1u64, 0u64]
+    assert shares(5, 0).is_empty()
+}
+
+test "names" {
+    assert valid_name("Ana")
+    assert !valid_name("")
+    assert !valid_name(" Ana")
+    assert !valid_name("Ana, Bo")
+    assert !valid_name("a name that is far too long")
+}
+
+test "balances and the payments that settle them" {
+    let people: Vec<str> = ["Ana", "Bo", "Cy"]
+    let ex: Vec<Expense> = [
+        Expense { id: 1, what: "Groceries", cents: 9000, payer: "Ana", among: ["Ana", "Bo", "Cy"] },
+        Expense { id: 2, what: "Museum", cents: 2000, payer: "Bo", among: ["Bo", "Cy"] },
+    ]
+    let s = summary(people, ex)
+    assert s.total == 11000
+    // Ana paid 90, her share is 30: +60. Bo paid 20, share 30 + 10: -20. Cy: 0 - 40.
+    assert s.people[0].balance == 6000
+    assert s.people[1].balance == -2000
+    assert s.people[2].balance == -4000
+    assert s.transfers == [
+        Transfer { from: "Cy", to: "Ana", cents: 4000 },
+        Transfer { from: "Bo", to: "Ana", cents: 2000 },
+    ]
+    // Balances always sum to zero.
+    let sum: i64 = 0
+    for p in s.people { sum += p.balance }
+    assert sum == 0
+}
+
+test "someone named in an expense but not listed still counts" {
+    let s = summary(["Ana"], [Expense { id: 1, what: "Taxi", cents: 1000, payer: "Ana", among: ["Ana", "Dee"] }])
+    assert s.people.len() == 2
+    assert s.people[1].name == "Dee"
+    assert s.people[1].involved
+    assert s.transfers == [Transfer { from: "Dee", to: "Ana", cents: 500 }]
+}
+
+test "nobody involved: no payments" {
+    let s = summary(["Ana", "Bo"], [])
+    assert s.transfers.is_empty()
+    assert !s.people[0].involved
+    let json = std.json.encode(s)
+    assert json.contains("\"transfers\":[]")
+}

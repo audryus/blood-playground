@@ -1,0 +1,94 @@
+/// A small static server, plus the one HTML page, built with blood-web's `Head`/`Document`.
+///
+/// There is no build step for the JavaScript: the page's *import map* tells the browser where
+/// `react`, `react-dom/client` and `htm` live (esm.sh, a CDN that serves npm packages as ES
+/// modules). `htm` gives JSX-like templates in plain JavaScript. So the browser needs internet
+/// access for React; everything else comes from this server.
+namespace server
+
+/// Exact versions, so the page doesn't change under you. `?external=react` makes react-dom use
+/// *our* `react` entry instead of bundling its own copy: one React for the whole page, which
+/// matters because the shell and the chart (mounted from inside the Blood island) share it.
+pub const REACT_URL: str = "https://esm.sh/react@19.1.0"
+pub const REACT_DOM_URL: str = "https://esm.sh/react-dom@19.1.0/client?external=react"
+pub const HTM_URL: str = "https://esm.sh/htm@3.1.1"
+
+/// The page. React renders into `#root`; until then (or without internet) the text inside it
+/// is what you see.
+pub fn page() -> str {
+    let head = web.Head.new("Trip splitter")
+    head.meta("description", "React and Blood on one page: a trip expense splitter.")
+    head.stylesheet("/style.css")
+    head.import_map("react", REACT_URL)
+    head.import_map("react-dom/client", REACT_DOM_URL)
+    head.import_map("htm", HTM_URL)
+    head.module_script("/app.js")
+    let v = web.View.new<web.NoMsg>()
+    v.div { v =>
+        v.id("root")
+        v.p { v =>
+            v.class("boot")
+            v.text("Loading React from esm.sh… (this example needs internet access for React)")
+        }
+    }
+    web.Document.from_view(move head, v).render()
+}
+
+priv const R_PAGE: u32 = 0u32
+priv const R_STATIC: u32 = 100u32
+
+/// The files served from `static/`. A fixed list, so no request can wander outside the folder.
+pub const STATIC_FILES: [str; 5] = ["style.css", "app.js", "chart.js", "blood-dom.js", "ledger.wasm"]
+
+/// Relative to the working directory (`make run` starts in web-react/).
+pub const STATIC_DIR: str = "static"
+
+pub layer Routes: http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", R_PAGE)?
+        for i in 0..STATIC_FILES.len() {
+            b.add(.Get, "/${STATIC_FILES[i]}", R_STATIC + i.to_u32())?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let r = meta.route_id
+        if r == R_PAGE {
+            return .Reply(http.Response.text(200, page()).with_content_type("text/html; charset=utf-8"))
+        }
+        // Unmatched requests arrive with `route_id` set to "no route": check both ends.
+        if r >= R_STATIC && (r - R_STATIC).to_u64() < STATIC_FILES.len() {
+            return .Reply(static_file((r - R_STATIC).to_u64()))
+        }
+        .Reply(http.Response.text(404, "not found\n"))
+    }
+}
+
+/// One of `STATIC_FILES`, read from disk on each request; `no-cache` so rebuilds show up.
+priv fn static_file(i: u64) -> http.Response needs { std.sys.Fs } {
+    let name = STATIC_FILES[i]
+    let bytes = std.sys.Fs.read(std.path.join(STATIC_DIR, name)) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "missing static/$name (did you run `make build`?)\n"),
+    }
+    http.Response.bytes(200, move bytes).with_content_type(web.mime_type(name)).with_header("Cache-Control", "no-cache")
+}
+
+/// `blood run server.main [-- PORT]` (default 8080).
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port: u16 = if args.len() > 0 { (std.num.parse_u64(args[0]) ?? 8080u64).to_u16() } else { 8080u16 }
+        provide { Routes, http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+            std.sys.Stdio.eprintln("🧾 Trip splitter on http://127.0.0.1:$port")
+            http.serve_exchange(port)?
+        }
+    }
+}
+
+test "the page has React's import map and the app script" {
+    let p = page()
+    assert p.contains("importmap")
+    assert p.contains(REACT_URL)
+    assert p.contains("/app.js")
+    assert p.contains("id=\"root\"")
+}

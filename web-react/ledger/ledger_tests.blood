@@ -1,0 +1,127 @@
+/// The ledger island, driven without a browser or React: the messages React would send are
+/// fed in by hand, and the port commands it would receive are counted.
+namespace ledger
+
+priv fn boot(init_state: str) -> web.IslandHost<State, Msg> {
+    let h = web.IslandHost.new<State, Msg>(State.open(init_state))
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = h.mount_with(init, draw, mut buf)
+    h
+}
+
+priv fn send(mut h: web.IslandHost<State, Msg>, msg: Msg, value: str) {
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = h.dispatch_msg(msg, web.Event.text(web.EVENT_SUBMIT, value), on, draw, mut buf)
+}
+
+priv fn deliver(mut h: web.IslandHost<State, Msg>, kind: u8, payload: str) {
+    let buf: [u8; 64] = [0u8; 64]
+    h.cmds.clear()
+    let dirty = notify(mut h.state, web.HostEvent.decode(kind.to_u32(), 0u32, payload), mut h.cmds)
+    let _ = h.settle(dirty, on, draw, mut buf)
+}
+
+priv fn html(s: State) -> str {
+    let v = web.View.new<Msg>()
+    draw(s, mut v)
+    v.render_html(.Static)
+}
+
+test "the shell's state string: people, and optional demo expenses" {
+    let s = State.open("people=Ana,Bo,Cy&demo=1")
+    assert s.people == ["Ana", "Bo", "Cy"]
+    assert s.expenses.len() == 3
+    let plain = State.open("people=Ana,Ana,,Bo")
+    assert plain.people == ["Ana", "Bo"]
+    assert plain.expenses.is_empty()
+    // Names with spaces come url-encoded.
+    assert State.open("people=Ana+Lu,Bo").people == ["Ana Lu", "Bo"]
+}
+
+test "mounting publishes the first summary to the shell and the chart" {
+    let h = boot("people=Ana,Bo,Cy&demo=1")
+    assert h.ops.count_opcode(web.OP_CMD) >= 2u32
+    let page = html(h.state)
+    assert page.contains("data-bw-hook=\"chart\"")
+    assert page.contains("data-bw-hook-src=\"/chart.js\"")
+    assert page.contains("Train tickets")
+}
+
+test "adding an expense reads the whole form" {
+    let h = boot("people=Ana,Bo")
+    send(mut h, .Add, "what=Pizza&amount=24.50&payer=Bo&among=Ana&among=Bo")
+    assert h.state.error == ""
+    assert h.state.expenses.len() == 1
+    let e = h.state.expenses[0]
+    assert e.cents == 2450
+    assert e.payer == "Bo"
+    assert e.among == ["Ana", "Bo"]
+    assert h.state.form_gen == 1
+    // Two port commands: the shell and the chart.
+    assert h.ops.count_opcode(web.OP_CMD) == 2u32
+}
+
+test "bad forms explain themselves and add nothing" {
+    let h = boot("people=Ana,Bo")
+    send(mut h, .Add, "what=&amount=3&payer=Ana&among=Ana")
+    assert h.state.error == "What was it for?"
+    send(mut h, .Add, "what=Taxi&amount=three&payer=Ana&among=Ana")
+    assert h.state.error.contains("amount")
+    send(mut h, .Add, "what=Taxi&amount=3&payer=Zed&among=Ana")
+    assert h.state.error == "Pick who paid."
+    send(mut h, .Add, "what=Taxi&amount=3&payer=Ana")
+    assert h.state.error.contains("Tick at least one")
+    assert h.state.expenses.is_empty()
+    assert html(h.state).contains("Tick at least one")
+}
+
+test "removing an expense" {
+    let h = boot("people=Ana,Bo,Cy&demo=1")
+    send(mut h, .Remove(2), "")
+    assert h.state.expenses.len() == 2
+    assert !html(h.state).contains("Train tickets")
+    send(mut h, .Remove(99), "")
+    assert h.ops.count == 0u32
+}
+
+test "the shell changes the people list (HOST_CUSTOM)" {
+    let h = boot("people=Ana,Bo")
+    deliver(mut h, web.HOST_CUSTOM, "people\nAna\nBo\nDee")
+    assert h.state.people == ["Ana", "Bo", "Dee"]
+    assert html(h.state).contains("value=\"Dee\"")
+    // The same list again changes nothing.
+    deliver(mut h, web.HOST_CUSTOM, "people\nAna\nBo\nDee")
+    assert h.ops.count == 0u32
+}
+
+test "the chart hook: ready gets data, pick filters the list" {
+    let h = boot("people=Ana,Bo,Cy&demo=1")
+    deliver(mut h, web.HOST_PORT, "chart\nready\n")
+    assert h.ops.count_opcode(web.OP_CMD) == 1u32
+    deliver(mut h, web.HOST_PORT, "chart\npick\nCy")
+    assert h.state.focus == "Cy"
+    let page = html(h.state)
+    // Cy is in all three demo expenses (two are split among everyone).
+    assert page.contains("Museum")
+    assert page.contains("Train tickets")
+    assert page.contains("Only expenses involving")
+    // Picking the same bar again shows everyone.
+    deliver(mut h, web.HOST_PORT, "chart\npick\nCy")
+    assert h.state.focus == ""
+}
+
+test "focus hides unrelated expenses" {
+    let h = boot("people=Ana,Bo,Cy")
+    send(mut h, .Add, "what=Taxi&amount=10&payer=Ana&among=Ana&among=Bo")
+    send(mut h, .Add, "what=Book&amount=5&payer=Cy&among=Cy")
+    deliver(mut h, web.HOST_PORT, "chart\npick\nBo")
+    let page = html(h.state)
+    assert page.contains("Taxi")
+    assert !page.contains("Book")
+}
+
+test "the chart message carries the focus first" {
+    let s = State.open("people=Ana,Bo")
+    s.focus = "Bo"
+    assert chart_message(s, "{}") == "Bo\n{}"
+}

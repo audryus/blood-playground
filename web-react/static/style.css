@@ -1,0 +1,107 @@
+/* Trip splitter: one stylesheet for the React shell, the Blood island and the React chart. */
+
+:root {
+  --bg: #f6f3ee;
+  --card: #fffdf9;
+  --ink: #23201c;
+  --muted: #7a7268;
+  --line: #e4ddd2;
+  --accent: #b4432e;   /* Blood red, for buttons */
+  --pos: #2f8a5b;      /* gets money back */
+  --neg: #c2503c;      /* owes money */
+  --radius: 12px;
+  color-scheme: light;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+#root { max-width: 1080px; margin: 0 auto; padding: 24px 20px 40px; }
+.boot { color: var(--muted); }
+
+h1 { margin: 0 0 4px; font-size: 1.6rem; }
+h2 { margin: 0 0 12px; font-size: 1.05rem; }
+h3 { margin: 0 0 10px; font-size: .95rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.muted, .hint { color: var(--muted); }
+.hint { font-size: .85rem; margin: 6px 0 0; }
+.error { color: var(--neg); margin: 8px 0 0; font-weight: 500; }
+
+.top { margin-bottom: 20px; }
+.top p { margin: 0; max-width: 70ch; }
+
+.grid { display: grid; grid-template-columns: minmax(0, 320px) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+.side { display: grid; gap: 20px; min-width: 0; }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
+
+footer { margin-top: 28px; font-size: .85rem; text-align: center; }
+
+/* ── Buttons and inputs (shared by React and Blood) ── */
+button, input, select { font: inherit; color: inherit; }
+input, select {
+  border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; background: #fff; min-width: 0;
+}
+input:focus, select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent); outline-offset: 0; }
+button { cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: #fff; padding: 7px 12px; }
+button:disabled { cursor: not-allowed; opacity: .35; }
+.btn--primary, .people__add button { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.link { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; }
+
+/* ── React: people ── */
+.chips { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 3px 4px 3px 11px; }
+.chip__x { border: 0; background: none; padding: 0 6px; color: var(--muted); }
+.people__add { display: flex; gap: 6px; }
+.people__add input { flex: 1; width: 0; }
+
+/* ── React: settle up ── */
+.total { display: flex; justify-content: space-between; align-items: baseline; margin: 0 0 4px; }
+.total strong { font-size: 1.4rem; font-variant-numeric: tabular-nums; }
+.settle > p.muted { font-size: .85rem; margin: 0 0 12px; }
+.transfers { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+.transfers .amount { float: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.even { margin: 0; color: var(--pos); font-weight: 600; }
+
+/* ── Blood island: the ledger ── */
+.ledger { display: grid; gap: 22px; }
+.add { display: grid; gap: 12px; }
+.add__row { display: grid; grid-template-columns: 1fr 110px 130px; gap: 10px; }
+@media (max-width: 560px) { .add__row { grid-template-columns: 1fr 1fr; } }
+.add label > span { display: block; font-size: .8rem; color: var(--muted); margin-bottom: 3px; }
+.add label input, .add label select { width: 100%; }
+.add__among { border: 1px solid var(--line); border-radius: 8px; margin: 0; padding: 8px 12px 10px; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.add__among legend { font-size: .8rem; color: var(--muted); padding: 0 4px; }
+.tick { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.add > .btn { justify-self: start; }
+
+.ledger__chart { border-top: 1px solid var(--line); padding-top: 16px; }
+.chart-host { min-height: 40px; }
+
+.ledger__list { border-top: 1px solid var(--line); padding-top: 16px; }
+.focus { background: var(--bg); border-radius: 8px; padding: 8px 12px; margin: 0 0 10px; }
+.expenses { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.expense { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.expense__main { display: flex; justify-content: space-between; gap: 10px; }
+.expense__amount { font-variant-numeric: tabular-nums; font-weight: 600; }
+.expense__who { grid-column: 1; font-size: .85rem; color: var(--muted); }
+.expense__remove { grid-column: 2; grid-row: 1 / span 2; align-self: center; border: 0; background: none; color: var(--muted); }
+.expense__remove:hover { color: var(--neg); }
+
+/* ── React inside Blood: the balance chart ── */
+.balances { margin: 0; }
+.balances svg { display: block; max-width: 520px; overflow: visible; }
+.balances .axis { stroke: var(--line); stroke-width: 2; }
+.balances .row { cursor: pointer; outline: none; }
+.balances .row__hit { fill: transparent; }
+.balances .row:hover .row__hit, .balances .row:focus .row__hit { fill: color-mix(in srgb, var(--ink) 5%, transparent); }
+.balances .bar { transition: opacity .15s; }
+.balances .bar--pos { fill: var(--pos); }
+.balances .bar--neg { fill: var(--neg); }
+.balances .bar--dim { opacity: .3; }
+.balances .bar--focus { stroke: var(--ink); stroke-width: 2; }
+.balances text { font-size: 12px; fill: var(--ink); dominant-baseline: middle; }
+.balances .value { font-variant-numeric: tabular-nums; fill: var(--muted); }

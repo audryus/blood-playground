@@ -1,0 +1,58 @@
+/// Money as integer cents: no floating point anywhere, so 0.1 + 0.2 is exactly 0.30.
+namespace split
+
+/// Parses what a person types: "12", "12.5", "12.50", " 1,234.5 " (commas are ignored).
+/// At most two decimals; no sign. `None` for anything else, or for zero.
+pub fn parse_money(raw: str) -> Option<u64> {
+    let t = raw.trim().replace(",", "")
+    if t.is_empty() { return .None }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if seen_dot {
+                if frac_digits == 2 { return .None }
+                frac = frac * 10 + d
+                frac_digits += 1
+            } else {
+                // A trip costs less than a billion: refuse anything bigger instead of overflowing.
+                if whole > 999_999_999 { return .None }
+                whole = whole * 10 + d
+            }
+        } else {
+            return .None
+        }
+    }
+    let cents = whole * 100 + if frac_digits == 1 { frac * 10 } else { frac }
+    if cents == 0 { .None } else { .Some(cents) }
+}
+
+/// "12.50" for 1250. Thousands are grouped: "1,234.00".
+pub fn format_money(cents: u64) -> str {
+    let whole = cents / 100
+    let frac = cents % 100
+    let digits = "$whole"
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 6)
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(digits.byte(i))
+    }
+    out.push_byte('.')
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Same, with a sign for balances: "+12.50", "-3.00", "0.00".
+pub fn format_signed(cents: i64) -> str {
+    if cents > 0 { return "+${format_money(cents.to_u64())}" }
+    if cents < 0 { return "-${format_money((0 - cents).to_u64())}" }
+    "0.00"
+}

@@ -1,0 +1,137 @@
+/// A trip: people, expenses, and what everyone owes.
+///
+/// `summary` is the result the page shows. It derives `std.Json`, because it travels to
+/// JavaScript (the React shell and the React chart read it with `JSON.parse`).
+namespace split
+
+/// One shared cost.
+@derive(Eq, Show)
+pub struct Expense {
+    pub id: u64
+    pub what: str
+    pub cents: u64
+    pub payer: str
+    /// Who shares it. Never empty.
+    pub among: Vec<str>
+}
+
+/// A name: 1 to 20 characters, no line breaks or commas (they separate names in messages).
+pub fn valid_name(name: str) -> bool {
+    let t = name.trim()
+    if t.is_empty() || t.len() > 20 || t != name { return false }
+    !(name.contains(",") || name.contains("\n"))
+}
+
+/// Splits `cents` among `n` people as evenly as cents allow. The leftover cents go one each to
+/// the first people, so the parts always add up exactly: 10.00 / 3 = 3.34 + 3.33 + 3.33.
+pub fn shares(cents: u64, n: u64) -> Vec<u64> {
+    if n == 0 { return [] }
+    let base = cents / n
+    let extra = cents % n
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(if i < extra { base + 1 } else { base }) }
+    out
+}
+
+/// One person's numbers.
+@derive(Eq, Show, std.Json)
+pub struct PersonSum {
+    pub name: str
+    /// What they paid for others and themselves.
+    pub paid: u64
+    /// Their part of the costs they were in.
+    pub share: u64
+    /// paid - share: above zero, the group owes them; below zero, they owe the group.
+    pub balance: i64
+    /// True when some expense mentions them; the shell only lets you remove people who aren't.
+    pub involved: bool
+}
+
+/// One payment that settles debts.
+@derive(Eq, Show, std.Json)
+pub struct Transfer {
+    pub from: str
+    pub to: str
+    pub cents: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Summary {
+    pub total: u64
+    pub people: Vec<PersonSum>
+    pub transfers: Vec<Transfer>
+}
+
+priv fn index_of(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Everyone's balance, then the payments that settle them.
+///
+/// People named in an expense but missing from `people` are added at the end, so the numbers
+/// always add up even if someone was removed from the list.
+pub fn summary(people: Vec<str>, expenses: Vec<Expense>) -> Summary {
+    let names = people.clone()
+    for e in expenses {
+        if index_of(names, e.payer).is_none() { names.push(e.payer.clone()) }
+        for n in e.among {
+            if index_of(names, n).is_none() { names.push(n.clone()) }
+        }
+    }
+    let paid = Vec.filled(names.len(), 0u64)
+    let share = Vec.filled(names.len(), 0u64)
+    let involved = Vec.filled(names.len(), false)
+    let total: u64 = 0
+    for e in expenses {
+        total += e.cents
+        let .Some(p) = index_of(names, e.payer) else { continue }
+        paid[p] += e.cents
+        involved[p] = true
+        let parts = shares(e.cents, e.among.len())
+        for i in 0..e.among.len() {
+            let .Some(k) = index_of(names, e.among[i]) else { continue }
+            share[k] += parts[i]
+            involved[k] = true
+        }
+    }
+    let sums: Vec<PersonSum> = []
+    for i in 0..names.len() {
+        sums.push(PersonSum {
+            name: names[i].clone(),
+            paid: paid[i],
+            share: share[i],
+            balance: paid[i].to_i64() - share[i].to_i64(),
+            involved: involved[i],
+        })
+    }
+    let transfers = settle(sums)
+    Summary { total, people: sums, transfers }
+}
+
+/// Greedy settling: the person who owes the most pays the person owed the most, as much as
+/// one of them needs; repeat. It needs at most (people - 1) payments, and in practice it is
+/// usually the shortest list too.
+pub fn settle(sums: Vec<PersonSum>) -> Vec<Transfer> {
+    let bal: Vec<i64> = []
+    for s in sums { bal.push(s.balance) }
+    let out: Vec<Transfer> = []
+    loop {
+        // Largest debtor (most negative) and largest creditor (most positive).
+        let d: u64 = 0
+        let c: u64 = 0
+        for i in 0..bal.len() {
+            if bal[i] < bal[d] { d = i }
+            if bal[i] > bal[c] { c = i }
+        }
+        if bal.is_empty() || bal[d] >= 0 || bal[c] <= 0 { break }
+        let owed = 0 - bal[d]
+        let amount = if owed < bal[c] { owed } else { bal[c] }
+        out.push(Transfer { from: sums[d].name.clone(), to: sums[c].name.clone(), cents: amount.to_u64() })
+        bal[d] += amount
+        bal[c] -= amount
+    }
+    out
+}

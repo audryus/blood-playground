@@ -1,0 +1,170 @@
+/// The ledger's view: the add form, the React chart's host element, and the expense list.
+namespace ledger
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("ledger")
+        draw_form(s, mut v)
+        v.div { v =>
+            v.class("ledger__chart")
+            v.h3 { v => v.text("Balances") }
+            // React renders into this element (static/chart.js). Blood draws it empty and never
+            // touches its children, so the two don't fight over the DOM.
+            v.div { v =>
+                v.id(CHART_ID)
+                v.class("chart-host")
+                v.hook_src("chart", "/chart.js")
+            }
+            v.p { v =>
+                v.class("hint")
+                v.text("Drawn by React, inside this Blood island. Click a bar to filter the list.")
+            }
+        }
+        draw_list(s, mut v)
+    }
+}
+
+priv fn draw_form(s: State, mut v: web.View<Msg>) {
+    v.form { v =>
+        // A new key after each add: a brand-new, empty form.
+        v.key("add-${s.form_gen}")
+        v.class("add")
+        v.on_submit(.Add)
+        v.h3 { v => v.text("Add an expense") }
+        if s.people.is_empty() {
+            v.p { v =>
+                v.class("hint")
+                v.text("Add people first (on the left).")
+            }
+            return
+        }
+        v.div { v =>
+            v.class("add__row")
+            v.label { v =>
+                v.span { v => v.text("What") }
+                v.input { v =>
+                    v.name_attr("what")
+                    v.placeholder("Dinner, fuel, tickets…")
+                    v.attr("maxlength", "60")
+                    v.attr("autocomplete", "off")
+                }
+            }
+            v.label { v =>
+                v.class("add__amount")
+                v.span { v => v.text("Amount") }
+                v.input { v =>
+                    v.name_attr("amount")
+                    v.placeholder("0.00")
+                    v.attr("inputmode", "decimal")
+                    v.attr("autocomplete", "off")
+                }
+            }
+            v.label { v =>
+                v.span { v => v.text("Paid by") }
+                v.select { v =>
+                    v.name_attr("payer")
+                    for i in 0..s.people.len() {
+                        v.option { v =>
+                            v.key("payer-${s.people[i]}")
+                            v.attr("value", s.people[i])
+                            if i == 0 { v.attr("selected", "") }
+                            v.text(s.people[i])
+                        }
+                    }
+                }
+            }
+        }
+        v.fieldset { v =>
+            v.class("add__among")
+            v.legend { v => v.text("Split among") }
+            for name in s.people {
+                v.label { v =>
+                    v.key("among-$name")
+                    v.class("tick")
+                    v.input { v =>
+                        v.type_attr("checkbox")
+                        v.name_attr("among")
+                        v.attr("value", name)
+                        v.attr("checked", "")
+                    }
+                    v.text(name)
+                }
+            }
+        }
+        if !s.error.is_empty() {
+            v.p { v =>
+                v.class("error")
+                v.role("alert")
+                v.text(s.error)
+            }
+        }
+        v.button { v =>
+            v.type_attr("submit")
+            v.class("btn btn--primary")
+            v.text("Add expense")
+        }
+    }
+}
+
+/// Whether `e` is shown under the current focus.
+pub fn shown(s: State, e: split.Expense) -> bool {
+    s.focus.is_empty() || e.payer == s.focus || e.among.contains(s.focus)
+}
+
+priv fn draw_list(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("ledger__list")
+        v.h3 { v => v.text("Expenses (${s.expenses.len()})") }
+        if !s.focus.is_empty() {
+            v.p { v =>
+                v.class("focus")
+                v.text("Only expenses involving ")
+                v.strong { v => v.text(s.focus) }
+                v.text(". ")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("link")
+                    v.on_click(.ShowAll)
+                    v.text("Show all")
+                }
+            }
+        }
+        if s.expenses.is_empty() {
+            v.p { v =>
+                v.class("hint")
+                v.text("Nothing yet.")
+            }
+            return
+        }
+        v.ul { v =>
+            v.class("expenses")
+            for e in s.expenses {
+                if !shown(s, e) { continue }
+                v.li { v =>
+                    v.key("exp-${e.id}")
+                    v.class("expense")
+                    v.div { v =>
+                        v.class("expense__main")
+                        v.strong { v => v.text(e.what) }
+                        v.span { v =>
+                            v.class("expense__amount")
+                            v.text(split.format_money(e.cents))
+                        }
+                    }
+                    v.div { v =>
+                        v.class("expense__who")
+                        v.text("${e.payer} paid · split among ${std.text.join(e.among, ", ")}")
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("expense__remove")
+                        v.aria_label("Remove ${e.what}")
+                        v.title_attr("Remove")
+                        v.on_click(.Remove(e.id))
+                        v.text("✕")
+                    }
+                }
+            }
+        }
+    }
+}

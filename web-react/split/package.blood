@@ -1,0 +1,7 @@
+/// Money rules for sharing costs: integer cents, fair rounding, and a short list of payments.
+Package {
+    name: "split"
+    src: "."
+    caps: []
+    test_caps: []
+}

@@ -16,6 +16,9 @@ its own project. Nothing here is production code.
 | [`todo-tui/`](todo-tui) | A small to-do list in the terminal, with Blood's `tui` package | Keyboard only; tested headless with `tui.TestApp` |
 | [`life-wasm/`](life-wasm) | Conway's Game of Life in the browser: the rules in Blood, compiled to WebAssembly | A 4.4 KB module with no imports; about 67 µs a step on a 120×72 board |
 | [`concurrency/`](concurrency) | A tour of Blood's concurrency next to Go: `fork`/`scope`, channels, `race`, timeouts, cancelling, `Mutex`, `Atomic`, `par_map` | 5 jobs of 200 ms finish in 200 ms; data races don't compile |
+| [`web-ssr/`](web-ssr) | A live auction rendered on the server with [blood-web](https://github.com/anomalyco/blood-web): bids pushed to every browser over SSE, a countdown island in wasm | Pages work without JavaScript; with it, bids and the clock update live |
+| [`web-spa/`](web-spa) | A shared pixel wall as a single-page app: the whole UI is a Blood island in wasm, with client-side routing | Paints travel over a WebSocket, presence and the feed over SSE |
+| [`web-react/`](web-react) | A trip expense splitter mixing React and Blood: a Blood island inside React, and a React chart inside the island | The two frameworks share a page and talk only through messages |
 
 The numbers come from one machine (Ryzen 5 8500G, RX 9070 XT, Linux 7.3, Hyprland), on
 2026-12-25. The benchmark READMEs give the method and the full tables, and `ui-bench`,
@@ -40,8 +43,9 @@ blood test         # run its tests
 blood check        # type-check without running
 ```
 
-`iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/` and `concurrency/` also have a Makefile (`make run`, `make test`, `make build`).
-`life-wasm/` needs `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`).
+`iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/` and the three `web-*` projects also have a Makefile (`make run`, `make test`, `make build`).
+The `web-*` projects were written on Blood 0.0.25 and pin blood-web to one commit.
+`life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`).
 The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood
 Browser and Zen. See their READMEs.
