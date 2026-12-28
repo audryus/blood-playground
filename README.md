@@ -26,12 +26,12 @@ The numbers come from one machine (Ryzen 5 8500G, RX 9070 XT, Linux 7.3, Hyprlan
 
 ## Getting started
 
-You need the Blood toolchain, 0.0.23 here. Install Blood as its
+You need the Blood toolchain, 0.0.25 here. Install Blood as its
 [repository](https://github.com/anomalyco/blood) explains, then:
 
 ```sh
-blood toolchain install 0.0.23
-blood toolchain default 0.0.23
+blood toolchain install 0.0.25
+blood toolchain default 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -44,7 +44,7 @@ blood check        # type-check without running
 ```
 
 `iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/` and the three `web-*` projects also have a Makefile (`make run`, `make test`, `make build`).
-The `web-*` projects were written on Blood 0.0.25 and pin blood-web to one commit.
+The `web-*` projects pin blood-web to one commit. The benchmarks were measured on 0.0.23; their READMEs say so.
 `life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`).
 The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood
