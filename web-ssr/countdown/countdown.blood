@@ -1,0 +1,164 @@
+/// The "time left" clock of a lot: a WebAssembly island.
+///
+/// Islands are blood-web's answer to "a little interactivity in a server-rendered page". The
+/// server calls `draw` to put the first frame straight into the HTML, so the page reads fine with
+/// JavaScript off. In the browser, `blood-dom.js` finds the `<div data-bw-island>` host, loads
+/// this module, and *resumes* it: it adopts the HTML that is already there instead of building it
+/// again. From then on this code ticks once a second through a host timer (`Cmds.timeout`).
+///
+/// The same `draw` runs in two places:
+/// - natively, inside the server, for SSR (`auction.pages` calls `View.island_of`);
+/// - as wasm32 in the browser, behind the `bw_*` exports at the bottom of this file.
+namespace countdown
+
+/// What the island knows: seconds left. The server writes it into `data-bw-state`.
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub secs: i64
+}
+
+/// The clock has no buttons, so it has no messages of its own. A message type is still needed by
+/// `View<Msg>`, so this one has a single unused case.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Noop
+}
+
+/// The host timer id. `bw_notify` gets it back as `HostEvent.Timeout(TICK)`.
+priv const TICK: u32 = 1u32
+
+/// Reads the state the server wrote into the page (`data-bw-state="125"`). Bad input means "over".
+pub fn init_state(raw: str) -> State {
+    State { secs: std.num.parse_i64(raw.trim()) ?? 0i64 }
+}
+
+/// `"1h 05m"` above an hour, `"04:07"` below it, `"closed"` at zero.
+pub fn label(secs: i64) -> str {
+    if secs <= 0i64 { return "closed" }
+    let h = secs / 3600i64
+    let m = (secs % 3600i64) / 60i64
+    let s = secs % 60i64
+    if h > 0i64 { return "${h}h ${pad2(m)}m" }
+    "${pad2(m)}:${pad2(s)}"
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 { "0$n" } else { "$n" }
+}
+
+/// The whole view: one `<span>`. The class changes in the last minute so CSS can turn it red.
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.span { v =>
+        v.class(if s.secs <= 0i64 { "clock is-over" } else if s.secs < 60i64 { "clock is-urgent" } else { "clock" })
+        v.text(label(s.secs))
+    }
+}
+
+/// Runs once when the island wakes up in the browser: start the timer if there is time left.
+pub fn start(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.secs > 0i64 { cmds.timeout(TICK, 1000u32) }
+}
+
+/// Events from the DOM. The clock has none, so nothing changes (`false` = "no redraw needed").
+pub fn on(mut _s: State, move _msg: Msg, _ev: web.Event, mut _cmds: web.Cmds<Msg>) -> bool {
+    false
+}
+
+/// Events from the host: here only our timer. Each tick takes a second off and books the next tick.
+/// Returns `true` when the view changed, so the island redraws and sends a patch.
+pub fn tick(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .Timeout(id) if id == TICK => {
+            if s.secs <= 0i64 { return false }
+            s.secs -= 1i64
+            if s.secs > 0i64 { cmds.timeout(TICK, 1000u32) }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ── WebAssembly exports ─────────────────────────────────────────────────────────────────────────
+//
+// blood-dom.js talks to an island through these functions only (the module imports nothing).
+// Each takes a `handle` to the island's state, kept in a box by `std.hot`. A call takes the box,
+// works, and puts it back. Output (DOM patches + host commands) is written into `out` as one
+// binary BWOP batch; the return value is its length.
+
+/// Creates the island from the state string the page carries.
+@export("bw_open")
+pub fn bw_open(init: [u8]) -> u64 {
+    let s = init_state(std.text.from_utf8_lossy(init))
+    std.hot.box_new(web.IslandHost.new<State, Msg>(s))
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<web.IslandHost<State, Msg>>(handle) { 1u32 } else { 0u32 }
+}
+
+/// Builds the DOM from scratch (used when there is no server HTML to adopt).
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    let n = h.mount_with(start, draw, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
+    n
+}
+
+/// Adopts the server-rendered HTML, then runs `start`, which books the first tick.
+@export("bw_resume")
+pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    let n = h.resume_with(start, draw, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
+    n
+}
+
+/// A DOM event on one of our bound nodes (none here, but the protocol expects the export).
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    let n = h.dispatch(slot, std.text.from_utf8_lossy(payload), on, draw, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
+    n
+}
+
+/// A host notification: timers, fetch replies, storage reads, ports... We only use timers.
+@export("bw_notify")
+pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    h.cmds.clear()
+    let ev = web.HostEvent.decode(kind, req_id, std.text.from_utf8_lossy(payload))
+    let dirty = tick(mut h.state, ev, mut h.cmds)
+    let n = h.settle(dirty, on, draw, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
+    n
+}
+
+/// Hands the rest of a batch that did not fit in `out` on the previous call.
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    let n = h.flush(mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
+    n
+}
+
+/// The package entry. A `cdylib` keeps only what its entry reaches, so `root` calls every export
+/// once behind a flag the browser never passes. The browser itself never calls `bw_root` with it.
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50u32 {
+        let empty: [u8; 1] = ['0']
+        let scratch: [u8; 64] = [0u8; 64]
+        let h = bw_open(empty)
+        let _ = bw_mount(h, mut scratch)
+        let _ = bw_resume(h, mut scratch)
+        let _ = bw_event(h, 0u32, empty, mut scratch)
+        let _ = bw_notify(h, 2u32, TICK, empty, mut scratch)
+        let _ = bw_flush(h, mut scratch)
+        let _ = bw_close(h)
+    }
+    0x4257_4f50u32
+}

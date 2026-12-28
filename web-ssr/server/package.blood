@@ -1,0 +1,16 @@
+/// The HTTP server: pages, the no-JS bid form, live panels over SSE, and static files.
+Package {
+    name: "server"
+    src: "."
+    entry: "server.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", caps: [], source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "0cad9e775519704e4b986a0b8c9a15ffa6078bd4", path: "pkg/web" } }
+        Dep { name: "auction", caps: [] }
+        Dep { name: "countdown", caps: [] }
+    ]
+    // Fs: read files in static/. Net + Clock + Scheduler: serve HTTP. Stdio: the startup line.
+    // Env: the optional port argument.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    test_caps: []
+}

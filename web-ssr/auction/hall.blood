@@ -1,0 +1,275 @@
+/// The hall: the auction house plus everybody watching it.
+///
+/// Each open lot page is a *viewer* with its own `web.LiveSession`. The session remembers the
+/// panel's state and the last view the browser has, so a redraw can be turned into a minimal
+/// patch. This file decides *which* viewers need a patch after each event; it does no I/O.
+/// Every method returns the frames to send as `Push` values, and the server hands them to its
+/// SSE hub. That split keeps the hard part (who sees what, when) testable without sockets.
+///
+/// Lifecycle of a viewer:
+/// 1. `open_lot`: `GET /lot/3` creates the viewer and renders the page, panel included.
+/// 2. `attach`: the page's `live.js` opens `GET /live/{sid}` (SSE). We send a *resume* frame
+///    (adopt the HTML already on screen), then a patch with anything that changed meanwhile.
+/// 3. `event`: a click or a submit arrives as `POST /live/{sid}/event`. We run the reducer and
+///    patch this viewer, and every other viewer of the lot if a bid went in.
+/// 4. `detach`: the SSE stream closed (tab closed). The viewer goes away; the others see the
+///    watcher count drop. Viewers that never attach (no JavaScript) expire after a minute.
+namespace auction
+
+/// Sessions that never connect are dropped after this long.
+pub const UNATTACHED_TTL_MS: u64 = 60_000u64
+
+/// Never keep more viewers than this; the oldest unattached ones go first.
+pub const MAX_VIEWERS: u64 = 2_000u64
+
+/// One open lot page.
+pub struct Viewer {
+    pub sid: u64
+    pub lot_id: u64
+    /// The SSE connection (`http.ConnId.raw()`), or 0 while not connected.
+    pub conn: u64
+    pub created_ms: u64
+    pub sess: web.LiveSession<Panel, PanelMsg>
+}
+
+/// One SSE frame for one connection. `event` is `bw-op` (what `connectLive` listens to).
+@derive(Eq, Show)
+pub struct Push {
+    pub conn: u64
+    pub id: str
+    pub data: str
+}
+
+/// What a live event did.
+pub struct EventReply {
+    /// `false` when the session is unknown (server restarted, or it expired).
+    pub found: bool
+    pub pushes: Vec<Push>
+    /// The nickname of an accepted bid, so the server can remember it in a cookie.
+    pub accepted_nick: str
+}
+
+pub struct Hall {
+    pub house: House
+    pub viewers: Vec<Viewer>
+    pub next_sid: u64
+}
+
+pub fn Hall.new(now_ms: u64) -> Hall {
+    Hall { house: House.seeded(now_ms), viewers: [], next_sid: 1u64 }
+}
+
+/// How many connected viewers a lot has.
+pub fn Hall.watchers(h: Hall, lot_id: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].lot_id == lot_id && h.viewers[i].conn != 0u64 { n += 1u64 }
+    }
+    n
+}
+
+priv fn Hall.viewer_index(h: Hall, sid: u64) -> Option<u64> {
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+/// `GET /lot/{id}`: creates a viewer and returns the whole page, or `.None` for an unknown lot.
+/// `nick` prefills the form (from the cookie). `flash_code` comes from the redirect after a no-JS
+/// bid (`?r=ok`), so that viewer sees how it went.
+pub fn Hall.open_lot(mut h: Hall, lot_id: u64, nick: str, flash_code: str, now_ms: u64) -> Option<str> {
+    let .Some(idx) = h.house.index_of(lot_id) else { return .None }
+    h.make_room()
+    let sid = h.next_sid
+    h.next_sid += 1u64
+    let panel = Panel.new(lot_id, nick)
+    let (flash, ok) = flash_for_code(flash_code)
+    panel.flash = flash
+    panel.flash_ok = ok
+    let sess = web.LiveSession.new<Panel, PanelMsg>(move panel)
+    // Count ourselves in: by the time anyone reads the number, this page is connected.
+    let watchers = h.watchers(lot_id) + 1u64
+    let v = web.View.new<PanelMsg>()
+    draw_panel(sess.state, h.house.lots[idx], watchers, now_ms, mut v)
+    // Renders resumable HTML (with `data-b` markers) and seeds the session with that tree.
+    let panel_html = sess.init_view(move v)
+    h.viewers.push(Viewer { sid, lot_id, conn: 0u64, created_ms: now_ms, sess: move sess })
+    .Some(page_lot(h.house, idx, now_ms, sid, panel_html))
+}
+
+/// Drops expired unattached viewers, then the oldest unattached ones while we are over the cap.
+priv fn Hall.make_room(mut h: Hall) {
+    while h.viewers.len() >= MAX_VIEWERS {
+        let .Some(i) = h.oldest_unattached() else { return }
+        let _ = h.viewers.remove(i) catch { NotFound { .. } => return }
+    }
+}
+
+priv fn Hall.oldest_unattached(h: Hall) -> Option<u64> {
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].conn == 0u64 { return .Some(i) }
+    }
+    .None
+}
+
+/// `GET /live/{sid}`: the page's SSE stream opened on connection `conn`.
+/// Returns nothing for an unknown session (the server then tells the browser to stop).
+///
+/// The first frame depends on the history of the session:
+/// - First connection: the browser shows exactly the HTML we rendered, so we send the *resume*
+///   ops that `init_view` prepared. They adopt the existing nodes and bind the events.
+/// - Reconnection (the stream dropped and EventSource retried): we no longer know what the
+///   browser shows, so we send a full remount of the current view instead.
+pub fn Hall.attach(mut h: Hall, sid: u64, conn: u64, now_ms: u64) -> Vec<Push> {
+    let out: Vec<Push> = []
+    let .Some(i) = h.viewer_index(sid) else { return out }
+    let lot_id = h.viewers[i].lot_id
+    h.viewers[i].conn = conn
+    if h.viewers[i].sess.seq == 0u64 {
+        h.viewers[i].sess.seq = 1u64
+        out.push(frame_of(h.viewers[i]))
+    } else {
+        h.remount_viewer(i, now_ms, mut out)
+    }
+    // The watcher count changed for everyone on this lot, this viewer included.
+    h.refresh(lot_id, now_ms, mut out)
+    out
+}
+
+/// The SSE frame for a viewer's latest ops batch.
+priv fn frame_of(vw: Viewer) -> Push {
+    Push { conn: vw.conn, id: "${vw.sess.seq}", data: web.base64_encode(vw.sess.ops.to_vec()) }
+}
+
+/// Redraws every *connected* viewer of a lot and collects their patches. Viewers that are not
+/// connected yet are skipped on purpose: their session must stay at the HTML they were sent,
+/// because that is what `attach` will resume from.
+priv fn Hall.refresh(mut h: Hall, lot_id: u64, now_ms: u64, mut out: Vec<Push>) {
+    let .Some(idx) = h.house.index_of(lot_id) else { return }
+    let watchers = h.watchers(lot_id)
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].lot_id != lot_id || h.viewers[i].conn == 0u64 { continue }
+        commit(mut h.viewers[i], h.house.lots[idx], watchers, now_ms, mut out)
+    }
+}
+
+/// Draws the panel again and diffs it against what this viewer's browser shows.
+priv fn commit(mut vw: Viewer, l: Lot, watchers: u64, now_ms: u64, mut out: Vec<Push>) {
+    let v = vw.sess.rec.begin_view()
+    draw_panel(vw.sess.state, l, watchers, now_ms, mut v)
+    vw.sess.ops.clear()
+    vw.sess.rec.update(move v, mut vw.sess.ops)
+    // Nothing changed for this viewer (say, a bid on another lot's tick): send nothing.
+    if vw.sess.ops.is_empty() { return }
+    vw.sess.seq += 1u64
+    out.push(frame_of(vw))
+}
+
+/// `POST /live/{sid}/event`: the browser reports an event on bound slot `slot` with `value`
+/// (for a submit, the form URL-encoded).
+pub fn Hall.event(mut h: Hall, sid: u64, slot: u32, value: str, now_ms: u64) -> EventReply {
+    let reply = EventReply { found: false, pushes: [], accepted_nick: "" }
+    let .Some(i) = h.viewer_index(sid) else { return reply }
+    reply.found = true
+    // Which message did we bind to this slot when we last drew? (`None`: a stale click.)
+    let .Some((msg, kind)) = h.viewers[i].sess.rec.binding_at(slot) else { return reply }
+    let lot_id = h.viewers[i].lot_id
+    let action = on_panel(mut h.viewers[i].sess.state, move msg, web.Event.text(kind, value))
+    match action {
+        .Nothing => {
+            let .Some(idx) = h.house.index_of(lot_id) else { return reply }
+            let watchers = h.watchers(lot_id)
+            commit(mut h.viewers[i], h.house.lots[idx], watchers, now_ms, mut reply.pushes)
+        }
+        .PlaceBid(nick, amount) => {
+            let r = h.house.place_bid(lot_id, nick, amount, now_ms)
+            h.viewers[i].sess.state.after_bid(nick, r)
+            if r == .Accepted { reply.accepted_nick = nick.trim() }
+            // Everyone on this lot sees the new price; this viewer also sees its message.
+            h.refresh(lot_id, now_ms, mut reply.pushes)
+        }
+    }
+    reply
+}
+
+/// The browser asked for a resync (it missed frames). Sends a full remount of the current view.
+pub fn Hall.resync(mut h: Hall, sid: u64, now_ms: u64) -> Vec<Push> {
+    let out: Vec<Push> = []
+    let .Some(i) = h.viewer_index(sid) else { return out }
+    h.remount_viewer(i, now_ms, mut out)
+    out
+}
+
+/// Rebuilds viewer `i`'s panel from scratch: the frame starts with "clear the root".
+priv fn Hall.remount_viewer(mut h: Hall, i: u64, now_ms: u64, mut out: Vec<Push>) {
+    let lot_id = h.viewers[i].lot_id
+    let .Some(idx) = h.house.index_of(lot_id) else { return }
+    let watchers = h.watchers(lot_id)
+    remount(mut h.viewers[i], h.house.lots[idx], watchers, now_ms, mut out)
+}
+
+priv fn remount(mut vw: Viewer, l: Lot, watchers: u64, now_ms: u64, mut out: Vec<Push>) {
+    let v = vw.sess.rec.begin_view()
+    draw_panel(vw.sess.state, l, watchers, now_ms, mut v)
+    vw.sess.ops.clear()
+    vw.sess.rec.mount(move v, mut vw.sess.ops)
+    vw.sess.seq += 1u64
+    if vw.conn != 0u64 { out.push(frame_of(vw)) }
+}
+
+/// The SSE stream on `conn` closed: forget its viewer and update the others' watcher count.
+pub fn Hall.detach(mut h: Hall, conn: u64, now_ms: u64) -> Vec<Push> {
+    let out: Vec<Push> = []
+    if conn == 0u64 { return out }
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].conn == conn {
+            let lot_id = h.viewers[i].lot_id
+            let _ = h.viewers.remove(i) catch { NotFound { .. } => return out }
+            h.refresh(lot_id, now_ms, mut out)
+            return out
+        }
+    }
+    out
+}
+
+/// The no-JavaScript form (`POST /lot/{id}/bid`). Live viewers of the lot see the bid too.
+pub fn Hall.form_bid(mut h: Hall, lot_id: u64, nick: str, amount_raw: str, now_ms: u64) -> (BidResult, Vec<Push>) {
+    let out: Vec<Push> = []
+    let .Some(amount) = parse_amount(amount_raw) else {
+        let min = match h.house.index_of(lot_id) {
+            .Some(i) => h.house.lots[i].min_next(),
+            .None => 0u64,
+        }
+        return (.TooLow(min), out)
+    }
+    let r = h.house.place_bid(lot_id, nick, amount, now_ms)
+    if r == .Accepted { h.refresh(lot_id, now_ms, mut out) }
+    (r, out)
+}
+
+/// The server's periodic tick: close lots whose time is up (their panels flip to "sold"), and
+/// drop viewers that never connected.
+pub fn Hall.tick(mut h: Hall, now_ms: u64) -> Vec<Push> {
+    let out: Vec<Push> = []
+    let closed = h.house.close_due(now_ms)
+    for id in closed { h.refresh(id, now_ms, mut out) }
+    loop (i: u64 = 0u64) {
+        if i >= h.viewers.len() { break }
+        let stale = h.viewers[i].conn == 0u64 && now_ms > h.viewers[i].created_ms + UNATTACHED_TTL_MS
+        if stale {
+            let _ = h.viewers.remove(i) catch { NotFound { .. } => break }
+            continue(i)
+        }
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// `POST /reset`: a fresh catalog. Open panels redraw with the new lots.
+pub fn Hall.reset(mut h: Hall, now_ms: u64) -> Vec<Push> {
+    let out: Vec<Push> = []
+    h.house = House.seeded(now_ms)
+    for id in 1u64..=h.house.lots.len() { h.refresh(id, now_ms, mut out) }
+    out
+}

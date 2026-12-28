@@ -1,0 +1,178 @@
+/// The auction itself: lots, bids, and the rules. No HTML here and no I/O, only data and
+/// functions, so the server, the pages and the tests all share one source of truth.
+///
+/// Time is a plain `u64` of milliseconds passed in by the caller. The server uses its monotonic
+/// clock; the tests use made-up numbers. Nothing in this file reads a clock itself.
+namespace auction
+
+/// One accepted bid.
+@derive(Eq, Show)
+pub struct Bid {
+    pub nick: str
+    pub amount: u64
+    pub at_ms: u64
+}
+
+/// One thing for sale. Prices are whole coins (no cents, to keep the demo simple).
+pub struct Lot {
+    pub id: u64
+    pub title: str
+    pub emoji: str
+    pub blurb: str
+    pub start_price: u64
+    /// The smallest raise over the current price.
+    pub step: u64
+    pub ends_at_ms: u64
+    /// Oldest first, so the last one is the leader.
+    pub bids: Vec<Bid>
+    /// Set by `House.close_due` when the deadline passes. No bid is taken after that.
+    pub closed: bool
+}
+
+/// The current price: the last bid, or the starting price when nobody has bid yet.
+pub fn Lot.price(l: Lot) -> u64 {
+    if l.bids.is_empty() { l.start_price } else { l.bids[l.bids.len() - 1].amount }
+}
+
+/// The lowest bid we accept now. The first bid may equal the starting price; later ones must
+/// raise it by at least `step`.
+pub fn Lot.min_next(l: Lot) -> u64 {
+    if l.bids.is_empty() { l.start_price } else { l.price() + l.step }
+}
+
+/// Who is winning right now ("" when nobody has bid).
+pub fn Lot.leader(l: Lot) -> str {
+    if l.bids.is_empty() { "" } else { l.bids[l.bids.len() - 1].nick.clone() }
+}
+
+/// Whole seconds left, rounded up so the clock never shows 0 while the lot is still open.
+pub fn Lot.secs_left(l: Lot, now_ms: u64) -> i64 {
+    if l.closed || now_ms >= l.ends_at_ms { return 0i64 }
+    ((l.ends_at_ms - now_ms + 999u64) / 1000u64).to_i64()
+}
+
+/// The whole auction house: every lot, in catalog order.
+pub struct House {
+    pub lots: Vec<Lot>
+}
+
+/// What `House.place_bid` says about a bid.
+@derive(Copy, Eq, Show)
+pub enum BidResult {
+    Accepted
+    NoSuchLot
+    Closed
+    /// The bid was under the minimum, which is given.
+    TooLow(u64)
+    /// The nickname is empty, too long, or uses characters we don't allow.
+    BadNick
+}
+
+/// A short sentence for a result, used by the pages and the live panel.
+pub fn BidResult.message(r: BidResult) -> str {
+    match r {
+        .Accepted => "Your bid is in. Good luck!",
+        .NoSuchLot => "That lot does not exist.",
+        .Closed => "Too late: this lot is closed.",
+        .TooLow(min) => "Too low: the minimum bid is now $min.",
+        .BadNick => "Pick a nickname: 1 to 16 letters, digits, spaces, - or _.",
+    }
+}
+
+/// A short code for a result, for the redirect after a no-JS bid (`/lot/3?r=low`).
+pub fn BidResult.code(r: BidResult) -> str {
+    match r {
+        .Accepted => "ok",
+        .NoSuchLot => "lot",
+        .Closed => "closed",
+        .TooLow(_) => "low",
+        .BadNick => "nick",
+    }
+}
+
+/// The message for a code from `BidResult.code`, and whether it is good news. `("", false)` for
+/// no code or an unknown one.
+pub fn flash_for_code(code: str) -> (str, bool) {
+    if code == "ok" { return (BidResult.Accepted.message(), true) }
+    if code == "closed" { return (BidResult.Closed.message(), false) }
+    if code == "nick" { return (BidResult.BadNick.message(), false) }
+    if code == "low" { return ("Too low: bid at least the minimum shown below.", false) }
+    ("", false)
+}
+
+priv fn lot(id: u64, emoji: str, title: str, blurb: str, start_price: u64, step: u64, ends_at_ms: u64) -> Lot {
+    Lot { id, title: title.clone(), emoji: emoji.clone(), blurb: blurb.clone(), start_price, step, ends_at_ms, bids: [], closed: false }
+}
+
+/// A fresh catalog whose deadlines are spread from 2 to 30 minutes after `now_ms`, so a demo
+/// shows lots closing early on and others still open later.
+pub fn House.seeded(now_ms: u64) -> House {
+    let min: u64 = 60_000u64
+    House {
+        lots: [
+            lot(1u64, "🎹", "Grand piano, slightly haunted", "Plays Chopin at 3 a.m. on its own. Tuned last spring.", 120u64, 10u64, now_ms + 2u64 * min),
+            lot(2u64, "🛶", "Canoe with one good paddle", "Floats. The second paddle is more of an idea.", 40u64, 5u64, now_ms + 5u64 * min),
+            lot(3u64, "🔭", "Brass telescope", "Saw Saturn's rings in 1911, and you can too.", 200u64, 20u64, now_ms + 9u64 * min),
+            lot(4u64, "🧭", "Compass that points to snacks", "Field-tested at three picnics. North is overrated.", 15u64, 1u64, now_ms + 14u64 * min),
+            lot(5u64, "🦖", "Life-size dinosaur egg (replica)", "Weighs 4 kg. Nothing has hatched. Yet.", 75u64, 5u64, now_ms + 20u64 * min),
+            lot(6u64, "📻", "Radio that only plays jazz", "All dials lead to Coltrane.", 60u64, 5u64, now_ms + 30u64 * min),
+        ],
+    }
+}
+
+/// Where the lot with this id sits in `lots`, if it exists.
+pub fn House.index_of(h: House, id: u64) -> Option<u64> {
+    for i in 0..h.lots.len() {
+        if h.lots[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// A nickname is 1 to 16 bytes of ASCII letters, digits, space, `-` or `_` (after trimming).
+pub fn valid_nick(nick: str) -> bool {
+    let n = nick.trim()
+    if n.is_empty() || n.len() > 16u64 { return false }
+    for i in 0..n.len() {
+        let b = n.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Tries to place a bid. On `.Accepted` the bid is stored; on anything else nothing changes.
+/// A lot whose deadline has passed is refused even if `close_due` has not run yet.
+pub fn House.place_bid(mut h: House, lot_id: u64, nick: str, amount: u64, now_ms: u64) -> BidResult {
+    let .Some(i) = h.index_of(lot_id) else { return .NoSuchLot }
+    if !valid_nick(nick) { return .BadNick }
+    let l = h.lots[i]
+    if l.closed || now_ms >= l.ends_at_ms { return .Closed }
+    let min = l.min_next()
+    if amount < min { return .TooLow(min) }
+    h.lots[i].bids.push(Bid { nick: nick.trim(), amount, at_ms: now_ms })
+    .Accepted
+}
+
+/// Closes every open lot whose deadline has passed and returns their ids (empty most of the time).
+/// The server calls this from its ticker, then refreshes the live panels of the lots it closed.
+pub fn House.close_due(mut h: House, now_ms: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..h.lots.len() {
+        if !h.lots[i].closed && now_ms >= h.lots[i].ends_at_ms {
+            h.lots[i].closed = true
+            ids.push(h.lots[i].id)
+        }
+    }
+    ids
+}
+
+/// Parses a bid amount typed by a person: digits only, surrounding spaces allowed.
+pub fn parse_amount(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let n = std.num.parse_u64(t) catch {
+        Malformed {} => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(n)
+}

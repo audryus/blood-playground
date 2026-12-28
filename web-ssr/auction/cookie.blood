@@ -1,0 +1,27 @@
+/// The `nick` cookie: remembers a bidder's nickname between pages, with or without JavaScript.
+/// Nicknames are restricted to letters, digits, `-`, `_` and spaces (see `valid_nick`), so the
+/// only character a cookie value cannot hold is the space; it travels as `%20`.
+namespace auction
+
+/// The cookie's name.
+pub const NICK_COOKIE: str = "nick"
+
+/// Finds the nickname in a `Cookie:` request header (`"a=1; nick=ada%20l; b=2"` gives `"ada l"`).
+/// Returns `""` when it is missing or not a valid nickname.
+pub fn nick_from_cookie(header: str) -> str {
+    let parts = header.split(";")
+    for i in 0..parts.len() {
+        let kv = parts[i].trim()
+        if kv.starts_with("$NICK_COOKIE=") {
+            let raw = kv[NICK_COOKIE.len() + 1u64..].clone()
+            let nick = raw.replace("%20", " ")
+            return if valid_nick(nick) { nick.trim() } else { "" }
+        }
+    }
+    ""
+}
+
+/// The `Set-Cookie:` value that stores `nick` for a year.
+pub fn nick_set_cookie(nick: str) -> str {
+    "$NICK_COOKIE=${nick.trim().replace(" ", "%20")}; Path=/; Max-Age=31536000; SameSite=Lax"
+}

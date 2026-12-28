@@ -1,0 +1,14 @@
+/// The "time left" clock, compiled to a freestanding wasm32 module (no imports, no caps).
+/// The server draws its first frame into the page; blood-dom.js then resumes it in the browser.
+Package {
+    name: "countdown"
+    src: "."
+    entry: "countdown.root"
+    deps: [
+        Dep { name: "web", caps: [], source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "0cad9e775519704e4b986a0b8c9a15ffa6078bd4", path: "pkg/web" } }
+    ]
+    caps: []
+    test_caps: []
+    // The browser calls these exports by name (bw_open, bw_resume, bw_notify, ...).
+    ffi: Ffi { symbols: ["bw_*"] }
+}

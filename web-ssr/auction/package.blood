@@ -1,0 +1,11 @@
+/// The auction model and every page, drawn with blood-web's `View`. No host access at all.
+Package {
+    name: "auction"
+    src: "."
+    deps: [
+        Dep { name: "web", caps: [], source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "0cad9e775519704e4b986a0b8c9a15ffa6078bd4", path: "pkg/web" } }
+        Dep { name: "countdown", caps: [] }
+    ]
+    caps: []
+    test_caps: []
+}

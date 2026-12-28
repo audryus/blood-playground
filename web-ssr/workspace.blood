@@ -1,0 +1,18 @@
+/// Live auction house: server-side rendering with blood-web.
+///
+/// Three packages:
+/// - `countdown`: a tiny WebAssembly island (the "time left" clock). Pure, no host access.
+/// - `auction`: the model (lots, bids, rules) and every page and panel, drawn with `web.View`.
+///   Pure too, so all of it is tested without a server or a browser.
+/// - `server`: the HTTP server (Blood's `pkg/http`). It owns the shared state, renders pages per
+///   request, and drives the live bid panels over Server-Sent Events.
+Workspace {
+    members: ["countdown", "auction", "server"]
+    // pkg/http reaches a few packages that need host access; these grants are the lines
+    // `blood pkg add http` prints. They are rooted at our direct dep, `http`, in `server`.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

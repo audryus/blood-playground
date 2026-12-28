@@ -1,0 +1,161 @@
+namespace auction_tests
+
+// Model ───────────────────────────────────────────────────────────────────────────────────────
+
+test "bids must reach the minimum, and later ones must raise by the step" {
+    let h = auction.House.seeded(0u64)
+    // Lot 2 starts at 40 and goes up by 5.
+    assert h.place_bid(2u64, "ada", 39u64, 10u64) == .TooLow(40u64)
+    assert h.place_bid(2u64, "ada", 40u64, 10u64) == .Accepted
+    assert h.place_bid(2u64, "bob", 44u64, 20u64) == .TooLow(45u64)
+    assert h.place_bid(2u64, "bob", 45u64, 20u64) == .Accepted
+    let l = h.lots[1]
+    assert l.price() == 45u64
+    assert l.leader() == "bob"
+    assert l.min_next() == 50u64
+}
+
+test "bad nicknames and unknown lots are refused" {
+    let h = auction.House.seeded(0u64)
+    assert h.place_bid(1u64, "", 500u64, 0u64) == .BadNick
+    assert h.place_bid(1u64, "<script>", 500u64, 0u64) == .BadNick
+    assert h.place_bid(1u64, "a name that is far too long", 500u64, 0u64) == .BadNick
+    assert h.place_bid(99u64, "ada", 500u64, 0u64) == .NoSuchLot
+}
+
+test "a lot closes at its deadline, even before the ticker notices" {
+    let h = auction.House.seeded(0u64)
+    let end = h.lots[0].ends_at_ms
+    assert h.lots[0].secs_left(end - 1500u64) == 2i64
+    assert h.place_bid(1u64, "ada", 120u64, end) == .Closed
+    let closed = h.close_due(end)
+    assert closed.len() == 1u64
+    assert closed[0] == 1u64
+    assert h.lots[0].closed
+    // Closing twice reports nothing new.
+    assert h.close_due(end + 10u64).is_empty()
+}
+
+test "amounts are whole numbers typed by people" {
+    assert auction.parse_amount(" 150 ") == .Some(150u64)
+    assert auction.parse_amount("") == .None
+    assert auction.parse_amount("12.5") == .None
+    assert auction.parse_amount("-3") == .None
+}
+
+test "the nick cookie survives spaces and rejects junk" {
+    assert auction.nick_from_cookie("theme=dark; nick=ada%20l; x=1") == "ada l"
+    assert auction.nick_from_cookie("nick=%3Cb%3E") == ""
+    assert auction.nick_from_cookie("") == ""
+    assert auction.nick_set_cookie("ada l").starts_with("nick=ada%20l; Path=/")
+}
+
+// Pages ───────────────────────────────────────────────────────────────────────────────────────
+
+test "the about page is plain HTML: no script tag at all" {
+    let html = auction.page_about()
+    assert html.contains("<form method=\"post\" action=\"/reset\">")
+    assert !html.contains("<script")
+}
+
+test "the catalog carries one resumable clock island per lot, and loads the runtime" {
+    let h = auction.House.seeded(0u64)
+    let html = auction.page_catalog(h, 0u64)
+    assert html.contains("Grand piano, slightly haunted")
+    assert html.contains("data-bw-island")
+    assert html.contains("data-bw-src=\"/countdown.wasm\"")
+    // Lot 1 ends in two minutes: the server already drew the clock at 02:00.
+    assert html.contains("02:00")
+    assert html.contains("data-bw-state=\"120\"")
+    assert html.contains("/blood-dom.js")
+}
+
+// Live panel ──────────────────────────────────────────────────────────────────────────────────
+
+test "the panel reducer turns a submitted form into a bid request" {
+    let p = auction.Panel.new(1u64, "")
+    let a = auction.on_panel(mut p, .Submit, web.Event.text(web.EVENT_SUBMIT, "nick=ada&amount=130"))
+    assert a == .PlaceBid("ada", 130u64)
+    let b = auction.on_panel(mut p, .Submit, web.Event.text(web.EVENT_SUBMIT, "nick=ada&amount=lots"))
+    assert b == .Nothing
+    assert p.flash.contains("whole coins")
+    // Quick bids need a nickname first.
+    assert auction.on_panel(mut p, .Quick(150u64), web.Event.empty()) == .Nothing
+    p.after_bid("ada", .Accepted)
+    assert p.nick == "ada"
+    assert p.form_gen == 1u64
+    assert auction.on_panel(mut p, .Quick(150u64), web.Event.empty()) == .PlaceBid("ada", 150u64)
+}
+
+/// The slot a message is bound to in a viewer's current view (what the browser would POST).
+fn slot_of(h: auction.Hall, vi: u64, want: auction.PanelMsg) -> u32 {
+    for s in 0u32..64u32 {
+        if h.viewers[vi].sess.rec.binding_at(s) is .Some((m, _)) {
+            if m == want { return s }
+        }
+    }
+    9999u32
+}
+
+test "two viewers: a bid by one is pushed to both, the watcher count follows them" {
+    let h = auction.Hall.new(0u64)
+    let page_a = h.open_lot(1u64, "", "", 0u64) ?? ""
+    assert page_a.contains("data-sid=\"1\"")
+    assert page_a.contains("/live.js")
+    let _ = h.open_lot(1u64, "bob", "", 0u64)
+    assert h.open_lot(42u64, "", "", 0u64).is_none()
+
+    // A connects: one resume frame. The panel was drawn counting A in, so no patch follows.
+    let first = h.attach(1u64, 101u64, 10u64)
+    assert first.len() == 1u64
+    assert first[0].conn == 101u64
+    assert first[0].id == "1"
+    // B connects: B gets its resume frame, then both get the new count (B's page was drawn
+    // before A connected, so it said 1).
+    let second = h.attach(2u64, 202u64, 20u64)
+    assert second.len() == 3u64
+    assert h.watchers(1u64) == 2u64
+
+    // A submits a bid through Live.
+    let slot = slot_of(h, 0u64, .Submit)
+    let r = h.event(1u64, slot, "nick=ada&amount=130", 30u64)
+    assert r.found
+    assert r.accepted_nick == "ada"
+    assert r.pushes.len() == 2u64
+    assert h.house.lots[0].leader() == "ada"
+    assert h.viewers[0].sess.state.flash_ok
+
+    // B leaves: A sees the count drop.
+    let gone = h.detach(202u64, 40u64)
+    assert gone.len() == 1u64
+    assert gone[0].conn == 101u64
+    assert h.watchers(1u64) == 1u64
+}
+
+test "a no-JS form bid shows up live, and unknown sessions are reported" {
+    let h = auction.Hall.new(0u64)
+    // Arriving from a no-JS redirect: the page carries the message.
+    let page = h.open_lot(3u64, "", "ok", 0u64) ?? ""
+    assert page.contains("Your bid is in")
+    let _ = h.attach(1u64, 7u64, 0u64)
+    let (r, pushes) = h.form_bid(3u64, "carol", "200", 5u64)
+    assert r == .Accepted
+    assert pushes.len() == 1u64
+    let (low, none) = h.form_bid(3u64, "dan", "201", 6u64)
+    assert low == .TooLow(220u64)
+    assert none.is_empty()
+    assert !h.event(77u64, 0u32, "", 0u64).found
+}
+
+test "the ticker closes lots and forgets pages that never connected" {
+    let h = auction.Hall.new(0u64)
+    let _ = h.open_lot(1u64, "", "", 0u64)
+    let _ = h.open_lot(1u64, "", "", 0u64)
+    let _ = h.attach(2u64, 9u64, 0u64)
+    let end = h.house.lots[0].ends_at_ms
+    let pushes = h.tick(end)
+    // Lot 1 closed: the connected viewer gets a patch; the unattached one has expired.
+    assert pushes.len() == 1u64
+    assert h.house.lots[0].closed
+    assert h.viewers.len() == 1u64
+}

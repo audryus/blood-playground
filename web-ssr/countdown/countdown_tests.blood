@@ -1,0 +1,37 @@
+namespace countdown_tests
+
+test "label formats hours, minutes and the end" {
+    assert countdown.label(0i64) == "closed"
+    assert countdown.label(-5i64) == "closed"
+    assert countdown.label(59i64) == "00:59"
+    assert countdown.label(247i64) == "04:07"
+    assert countdown.label(3900i64) == "1h 05m"
+}
+
+test "the state comes from the page, bad input means over" {
+    assert countdown.init_state(" 125 ").secs == 125i64
+    assert countdown.init_state("soon").secs == 0i64
+}
+
+test "a tick takes one second off and books the next tick" {
+    let s = countdown.State { secs: 2i64 }
+    let cmds = web.Cmds.new<countdown.Msg>()
+    assert countdown.tick(mut s, .Timeout(1u32), mut cmds)
+    assert s.secs == 1i64
+    assert countdown.tick(mut s, .Timeout(1u32), mut cmds)
+    assert s.secs == 0i64
+    // At zero the clock stops: nothing changes any more.
+    assert !countdown.tick(mut s, .Timeout(1u32), mut cmds)
+    // Someone else's timer is not ours.
+    let t = countdown.State { secs: 9i64 }
+    assert !countdown.tick(mut t, .Timeout(7u32), mut cmds)
+}
+
+test "server HTML is resumable: it carries data-b markers for the browser to adopt" {
+    let v = web.View.new<countdown.Msg>()
+    countdown.draw(countdown.State { secs: 30i64 }, mut v)
+    let html = v.render_html(.Resumable)
+    assert html.contains("clock is-urgent")
+    assert html.contains("00:30")
+    assert html.contains("data-b=")
+}

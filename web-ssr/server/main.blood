@@ -1,0 +1,27 @@
+/// Starts the auction server: `blood run server.main [-- PORT]` (default 8080).
+///
+/// `main` is where the app is assembled. Each `provide` block picks the implementation of a
+/// service for everything inside it:
+/// - `std.sys.Host`: real files, sockets and clock (tests could provide fakes instead);
+/// - `http.SseHub.Memory`: the in-memory registry of open SSE streams;
+/// - `Hall.Memory`: our shared state (it needs the hub to send patches);
+/// - `Routes` + `Tick`: our HTTP routes and the periodic tick;
+/// - `WorkerLane.None` / `PipeLane.None`: no worker threads or proxying; every handler runs on
+///   the reactor, which is plenty here (handlers only touch memory).
+namespace server
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port: u16 = if args.len() > 0 { (std.num.parse_u64(args[0]) ?? 8080u64).to_u16() } else { 8080u16 }
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            provide { Hall.Memory } {
+                provide { Routes, Tick, http.WorkerLane.None, http.PipeLane.None } {
+                    std.sys.Stdio.eprintln("🔨 Blood & Gavel on http://127.0.0.1:$port")
+                    // A tick every 500 ms closes lots on time even when no request comes in.
+                    http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(500u64) })?
+                }
+            }
+        }
+    }
+}

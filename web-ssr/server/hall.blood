@@ -1,0 +1,117 @@
+/// The one piece of shared, mutable state in the server: the `auction.Hall`, behind a mutex.
+///
+/// `Hall` is a *shareable service*: any request handler can call `Hall.attach(..)` and friends,
+/// and `main` decides which implementation (layer) answers. `Hall.Memory` keeps everything in
+/// memory; a database-backed layer could replace it without touching the routes.
+///
+/// All the logic lives in the pure `auction.Hall`. This layer only adds the lock and the I/O: it
+/// sends the `Push` frames that the pure code returns to the SSE hub, *while still holding the
+/// lock*, so the frames of one viewer always leave in order (the browser drops a patch whose id
+/// is not newer than the last one it applied).
+namespace server
+
+pub shareable service Hall {
+    /// `GET /`: the catalog page.
+    fn catalog(now_ms: u64) -> str
+    /// `GET /lot/{id}`: a new viewer and its page, or `.None` for an unknown lot.
+    fn open_lot(lot_id: u64, nick: str, flash_code: str, now_ms: u64) -> Option<str>
+    /// The viewer's SSE stream is open on `conn`. `false` for an unknown session.
+    fn attach(sid: u64, conn: http.ConnId, now_ms: u64) -> bool
+    /// An event from the browser. `.None` for an unknown session; else the nickname of an
+    /// accepted bid (or "").
+    fn event(sid: u64, slot: u32, value: str, now_ms: u64) -> Option<str>
+    /// The browser missed frames and wants the panel redrawn from scratch.
+    fn resync(sid: u64, now_ms: u64)
+    /// The SSE stream on `conn` closed.
+    fn detach(conn: http.ConnId, now_ms: u64)
+    /// The no-JS form.
+    fn form_bid(lot_id: u64, nick: str, amount: str, now_ms: u64) -> auction.BidResult
+    /// Periodic housekeeping (closing lots).
+    fn tick(now_ms: u64)
+    /// Fresh lots, fresh deadlines.
+    fn reset(now_ms: u64)
+}
+
+/// Turns the `u64` the pure code stores back into the hub's connection id.
+priv fn conn_of(raw: u64) -> http.ConnId {
+    http.ConnId { slot: (raw & 0xffff_ffffu64).to_u32(), gen: (raw >> 32u64).to_u32() }
+}
+
+/// Hands each frame to the SSE hub, which queues it on that connection.
+/// A frame for a connection that just closed is dropped by the hub (`push_to` returns false).
+priv fn send(pushes: Vec<auction.Push>) needs { http.SseHub } {
+    for i in 0..pushes.len() {
+        let p = pushes[i]
+        let _ = http.SseHub.push_to(conn_of(p.conn), http.SseFrame { event: "bw-op", id: p.id.clone(), data: p.data.clone() })
+    }
+}
+
+/// Monotonic milliseconds, the same clock `http.Ticker` passes to `on_tick`.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// A new hall, locked up. (A layer's `let` takes a plain call, so this lives in a helper.)
+priv fn fresh_hall() -> std.sync.Mutex<auction.Hall> needs { std.sys.Clock } {
+    std.sync.Mutex.new(auction.Hall.new(now_ms()))
+}
+
+pub layer Hall.Memory: Hall needs { http.SseHub, std.sys.Clock } {
+    let st: std.sync.Mutex<auction.Hall> = fresh_hall()
+
+    fn catalog(now_ms: u64) -> str {
+        st.with { h => auction.page_catalog(h.house, now_ms) }
+    }
+
+    fn open_lot(lot_id: u64, nick: str, flash_code: str, now_ms: u64) -> Option<str> {
+        st.with { mut h => h.open_lot(lot_id, nick, flash_code, now_ms) }
+    }
+
+    fn attach(sid: u64, conn: http.ConnId, now_ms: u64) -> bool {
+        st.with { mut h =>
+            let pushes = h.attach(sid, conn.raw(), now_ms)
+            send(pushes)
+            !pushes.is_empty()
+        }
+    }
+
+    fn event(sid: u64, slot: u32, value: str, now_ms: u64) -> Option<str> {
+        st.with { mut h =>
+            let r = h.event(sid, slot, value, now_ms)
+            send(r.pushes)
+            if r.found { .Some(r.accepted_nick.clone()) } else { .None }
+        }
+    }
+
+    fn resync(sid: u64, now_ms: u64) {
+        st.with { mut h => send(h.resync(sid, now_ms)) }
+    }
+
+    fn detach(conn: http.ConnId, now_ms: u64) {
+        st.with { mut h => send(h.detach(conn.raw(), now_ms)) }
+    }
+
+    fn form_bid(lot_id: u64, nick: str, amount: str, now_ms: u64) -> auction.BidResult {
+        st.with { mut h =>
+            let (r, pushes) = h.form_bid(lot_id, nick, amount, now_ms)
+            send(pushes)
+            r
+        }
+    }
+
+    fn tick(now_ms: u64) {
+        st.with { mut h => send(h.tick(now_ms)) }
+    }
+
+    fn reset(now_ms: u64) {
+        st.with { mut h => send(h.reset(now_ms)) }
+    }
+}
+
+/// The server's ticker: every `tick_ms` the reactor calls `on_tick` between requests.
+pub layer Tick: http.Ticker needs { Hall } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Hall.tick(now_ms)
+        http.TickAction.Continue
+    }
+}

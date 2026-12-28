@@ -1,0 +1,162 @@
+/// Every URL the server answers, as one `http.Exchange` layer.
+///
+/// `pkg/http` asks an Exchange two things: its `routes` (registered once at start-up, each with
+/// a small numeric id) and how to `handle` a request whose route matched. `handle` returns an
+/// `Outcome`: a normal `Reply`, or `Sse` to keep the connection open as an event stream.
+///
+/// | Method | Path                 | What                                                    |
+/// |--------|----------------------|---------------------------------------------------------|
+/// | GET    | `/`                  | catalog page (SSR + clock islands)                      |
+/// | GET    | `/about`             | explanation page (SSR, zero JavaScript)                 |
+/// | GET    | `/lot/{id}`          | lot page (SSR + clock island + live panel)              |
+/// | POST   | `/lot/{id}/bid`      | the no-JS bid form; answers `303 See Other`             |
+/// | GET    | `/live/{sid}`        | the live panel's SSE stream (`bw-op` patches)           |
+/// | POST   | `/live/{sid}/event`  | events from the live panel (JSON from blood-dom.js)     |
+/// | POST   | `/reset`             | puts every lot back on sale                             |
+/// | GET    | `/style.css` & co.   | files from `static/`                                    |
+namespace server
+
+priv const R_CATALOG: u32 = 0u32
+priv const R_ABOUT: u32 = 1u32
+priv const R_LOT: u32 = 2u32
+priv const R_BID: u32 = 3u32
+priv const R_LIVE: u32 = 4u32
+priv const R_EVENT: u32 = 5u32
+priv const R_RESET: u32 = 6u32
+/// Static files take ids from here on, in the order of `STATIC_FILES`.
+priv const R_STATIC: u32 = 100u32
+
+/// The files served from `static/`. A fixed list, so no request can wander outside the folder.
+pub const STATIC_FILES: [str; 4] = ["style.css", "live.js", "blood-dom.js", "countdown.wasm"]
+
+/// Where the static files are, relative to the working directory (`make run` starts in web-ssr/).
+pub const STATIC_DIR: str = "static"
+
+pub layer Routes: http.Exchange needs { Hall, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", R_CATALOG)?
+        b.add(.Get, "/about", R_ABOUT)?
+        b.add(.Get, "/lot/{id}", R_LOT)?
+        b.add(.Post, "/lot/{id}/bid", R_BID)?
+        // `add_stream` marks a route whose answer is a long-lived stream (SSE).
+        b.add_stream(.Get, "/live/{sid}", R_LIVE)?
+        b.add(.Post, "/live/{sid}/event", R_EVENT)?
+        b.add(.Post, "/reset", R_RESET)?
+        for i in 0..STATIC_FILES.len() {
+            b.add(.Get, "/${STATIC_FILES[i]}", R_STATIC + i.to_u32())?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let now = now_ms()
+        let r = meta.route_id
+        if r == R_CATALOG { return .Reply(html(200, Hall.catalog(now))) }
+        if r == R_ABOUT { return .Reply(html(200, auction.page_about())) }
+        if r == R_LOT { return .Reply(lot_page(req, now)) }
+        if r == R_BID { return .Reply(form_bid(req, now)) }
+        if r == R_LIVE { return live_stream(meta, req, now) }
+        if r == R_EVENT { return .Reply(live_event(req, now)) }
+        if r == R_RESET {
+            Hall.reset(now)
+            return .Reply(see_other("/"))
+        }
+        // Unmatched paths also arrive here, with `meta.route_id` set to "no route", so the range
+        // must be checked on both ends before indexing `STATIC_FILES`.
+        if r >= R_STATIC && (r - R_STATIC).to_u64() < STATIC_FILES.len() {
+            return .Reply(static_file((r - R_STATIC).to_u64()))
+        }
+        .Reply(html(404, auction.page_not_found()))
+    }
+
+    /// Called when an exchange ends. For a live stream that means the tab went away.
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == R_LIVE { Hall.detach(meta.conn_id, now_ms()) }
+    }
+}
+
+/// An HTML response.
+priv fn html(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("text/html; charset=utf-8")
+}
+
+/// `303 See Other`: after a POST, send the browser to a page it can GET (and reload safely).
+priv fn see_other(location: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", location)
+}
+
+/// The `{id}` path parameter as a number (0 when it is not one; no lot or session has id 0).
+priv fn id_param(req: http.Request) -> u64 {
+    std.num.parse_u64(req.param(0) ?? "") ?? 0u64
+}
+
+/// The nickname from the `nick` cookie, if any.
+priv fn cookie_nick(req: http.Request) -> str {
+    auction.nick_from_cookie(req.header("Cookie") ?? "")
+}
+
+/// `GET /lot/{id}[?r=code]`.
+priv fn lot_page(req: http.Request, now: u64) -> http.Response needs { Hall } {
+    let query = web.form_parse(std.text.from_utf8_lossy(req.query()))
+    let code = query.get("r") ?? ""
+    match Hall.open_lot(id_param(req), cookie_nick(req), code, now) {
+        .Some(page) => html(200, move page).with_header("Cache-Control", "no-store"),
+        .None => html(404, auction.page_not_found()),
+    }
+}
+
+/// `POST /lot/{id}/bid` (no JavaScript): place the bid, then redirect back to the lot with a
+/// result code. The redirect also stores the nickname in a cookie for next time.
+priv fn form_bid(req: http.Request, now: u64) -> http.Response needs { Hall } {
+    let id = id_param(req)
+    let form = web.form_parse(std.text.from_utf8_lossy(req.body_bytes()))
+    let nick = form.get("nick") ?? ""
+    let r = Hall.form_bid(id, nick, form.get("amount") ?? "", now)
+    let res = see_other("/lot/$id?r=${r.code()}")
+    if r == .Accepted { res.with_header("Set-Cookie", auction.nick_set_cookie(nick)) } else { res }
+}
+
+/// `GET /live/{sid}`: turn this connection into an SSE stream and attach the viewer to it.
+/// The first frames (resume + catch-up) are queued now and go out as soon as the stream starts.
+/// An unknown session gets `204`, which tells EventSource to stop retrying.
+priv fn live_stream(meta: http.RequestMeta, req: http.Request, now: u64) -> http.Outcome needs { Hall } {
+    if !Hall.attach(id_param(req), meta.conn_id, now) {
+        return .Reply(http.Response.no_content())
+    }
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+}
+
+/// `POST /live/{sid}/event`: blood-dom.js sends `{"slot":3,"kind":3,"value":"nick=ada&amount=130"}`.
+/// The answer carries no body: the visible result arrives as a patch on the SSE stream.
+/// `?resync=1` (no body) asks for a full redraw.
+priv fn live_event(req: http.Request, now: u64) -> http.Response needs { Hall } {
+    let sid = id_param(req)
+    if std.text.from_utf8_lossy(req.query()).contains("resync=1") {
+        Hall.resync(sid, now)
+        return http.Response.no_content()
+    }
+    let body = req.body_bytes()
+    let parsed = try {
+        let c = std.json.Cursor.new(body)
+        let slot = c.field("slot")?.as_u64()?
+        let value = c.opt_str("value")? ?? ""
+        (slot, value)
+    }
+    let .Ok((slot, value)) = parsed else { return http.Response.text(400, "bad event\n") }
+    match Hall.event(sid, slot.to_u32(), value, now) {
+        .None => http.Response.text(410, "session gone; reload the page\n"),
+        .Some(nick) => {
+            let res = http.Response.no_content()
+            if nick.is_empty() { res } else { res.with_header("Set-Cookie", auction.nick_set_cookie(nick)) }
+        }
+    }
+}
+
+/// One of `STATIC_FILES`, read from disk on each request (fine for a demo, and edits show up
+/// without a restart). `no-cache` makes the browser revalidate, so a rebuilt `.wasm` is picked up.
+priv fn static_file(i: u64) -> http.Response needs { std.sys.Fs } {
+    let name = STATIC_FILES[i]
+    let bytes = std.sys.Fs.read(std.path.join(STATIC_DIR, name)) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "missing static/$name (did you run `make build`?)\n")
+    }
+    http.Response.bytes(200, move bytes).with_content_type(web.mime_type(name)).with_header("Cache-Control", "no-cache")
+}

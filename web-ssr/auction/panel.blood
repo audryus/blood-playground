@@ -1,0 +1,222 @@
+/// The bid panel on a lot page: the part of the page that is *live*.
+///
+/// blood-web's Live mode works like this: the server keeps one `web.LiveSession` per open page
+/// (a "viewer"). The session holds this file's `Panel` state and the last view it sent. When
+/// something changes (this viewer typed, someone else bid, the lot closed), the server calls
+/// `draw_panel` again, the session diffs the new view against the old one, and only the changes
+/// travel to the browser as a small binary patch (BWOP) over Server-Sent Events. The browser runs
+/// no app code at all: `blood-dom.js` applies patches and POSTs clicks back.
+///
+/// The panel is a plain HTML form as well, so with JavaScript off the same markup posts to
+/// `/lot/{id}/bid` and the server answers with a redirect (see `server.routes`).
+///
+/// Everything here is pure: the server feeds in the lot and the number of watchers, and decides
+/// what a `PanelAction` means. The tests drive it the same way.
+namespace auction
+
+/// Per-viewer state. Each open page has its own: what they typed, what we last told them.
+pub struct Panel {
+    pub lot_id: u64
+    /// The nickname this viewer bids with (from the `nick` cookie, or their last bid).
+    pub nick: str
+    /// A message for this viewer only ("Too low...", "Your bid is in").
+    pub flash: str
+    pub flash_ok: bool
+    /// Bumped after an accepted bid. The form is keyed by it, so the browser gets a fresh form
+    /// and the amount field empties itself, without us having to control the input's value.
+    pub form_gen: u64
+}
+
+pub fn Panel.new(lot_id: u64, nick: str) -> Panel {
+    Panel { lot_id, nick: nick.clone(), flash: "", flash_ok: false, form_gen: 0u64 }
+}
+
+/// What the browser can send us. `Copy` because blood-web stores one per bound event slot.
+@derive(Copy, Eq, Show)
+pub enum PanelMsg {
+    /// The form was submitted; the event value is the form, URL-encoded (`nick=..&amount=..`).
+    Submit
+    /// A quick-bid button with its amount baked in when the panel was drawn.
+    Quick(u64)
+    /// The ✕ on the flash message.
+    DismissFlash
+}
+
+/// What the server should do after a message. Placing a bid touches the shared house, which this
+/// pure code does not own, so it only *asks* for it.
+@derive(Eq, Show)
+pub enum PanelAction {
+    Nothing
+    PlaceBid(str, u64)
+}
+
+/// The reducer: updates this viewer's panel and says what (if anything) the server must do.
+pub fn on_panel(mut p: Panel, move msg: PanelMsg, ev: web.Event) -> PanelAction {
+    match msg {
+        .DismissFlash => {
+            p.flash = ""
+            .Nothing
+        }
+        .Quick(amount) => {
+            if p.nick.is_empty() {
+                p.flash = "Type a nickname and bid once with the form first."
+                p.flash_ok = false
+                return .Nothing
+            }
+            .PlaceBid(p.nick.clone(), amount)
+        }
+        .Submit => {
+            let form = web.form_parse(ev.value)
+            let nick = (form.get("nick") ?? "").trim()
+            let .Some(amount) = parse_amount(form.get("amount") ?? "") else {
+                p.flash = "Type an amount in whole coins, like 150."
+                p.flash_ok = false
+                return .Nothing
+            }
+            .PlaceBid(move nick, amount)
+        }
+    }
+}
+
+/// Records how a bid went, for this viewer. An accepted bid also remembers the nickname and
+/// asks for a fresh (empty) form.
+pub fn Panel.after_bid(mut p: Panel, nick: str, r: BidResult) {
+    p.flash = r.message()
+    p.flash_ok = r == .Accepted
+    if r == .Accepted {
+        p.nick = nick.trim()
+        p.form_gen += 1u64
+    }
+}
+
+/// Draws the panel for lot `l`, as seen by viewer `p`, with `watchers` live viewers on this lot.
+pub fn draw_panel(p: Panel, l: Lot, watchers: u64, now_ms: u64, mut v: web.View<PanelMsg>) {
+    let open = l.secs_left(now_ms) > 0i64
+    v.section { v =>
+        v.class(if open { "panel" } else { "panel is-closed" })
+        v.aria_label("Bids")
+
+        // The headline: current price and who leads, or the final result.
+        v.div { v =>
+            v.class("panel__now")
+            v.span { v =>
+                v.class("panel__label")
+                v.text(if open { "Current price" } else { "Final price" })
+            }
+            v.strong { v =>
+                v.class("panel__price")
+                v.text("🪙 ${l.price()}")
+            }
+            v.span { v =>
+                v.class("panel__leader")
+                let leader = l.leader()
+                if leader.is_empty() {
+                    v.text(if open { "no bids yet" } else { "closed without a bid" })
+                } else if open {
+                    v.text("leading: $leader")
+                } else {
+                    v.text("🔨 sold to $leader")
+                }
+            }
+        }
+
+        // A message for this viewer only.
+        if !p.flash.is_empty() {
+            v.p { v =>
+                v.class(if p.flash_ok { "flash is-ok" } else { "flash is-err" })
+                v.attr("role", "status")
+                v.span { v => v.text(p.flash) }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("flash__close")
+                    v.aria_label("Dismiss")
+                    v.on_click(.DismissFlash)
+                    v.text("✕")
+                }
+            }
+        }
+
+        if open {
+            // The form works twice: blood-dom.js intercepts `submit` and sends `.Submit` over
+            // Live, and without JavaScript the browser posts it to `action` like any old form.
+            v.form { v =>
+                v.key("form-${p.form_gen}")
+                v.class("panel__form")
+                v.attr("method", "post")
+                v.attr("action", "/lot/${l.id}/bid")
+                v.on_submit(.Submit)
+                v.label { v =>
+                    v.span { v => v.text("Nickname") }
+                    v.input { v =>
+                        v.type_attr("text")
+                        v.name_attr("nick")
+                        v.attr("value", p.nick)
+                        v.attr("maxlength", "16")
+                        v.attr("autocomplete", "nickname")
+                        v.placeholder("e.g. ada")
+                        v.required(true)
+                    }
+                }
+                v.label { v =>
+                    v.span { v => v.text("Your bid") }
+                    v.input { v =>
+                        v.type_attr("number")
+                        v.name_attr("amount")
+                        v.attr("min", "${l.min_next()}")
+                        v.attr("step", "1")
+                        v.placeholder("${l.min_next()} or more")
+                        v.required(true)
+                    }
+                }
+                v.button { v =>
+                    v.type_attr("submit")
+                    v.class("btn btn--primary")
+                    v.text("Place bid")
+                }
+            }
+            // Quick bids. They only make sense with Live on, so CSS shows them only when
+            // `live.js` has marked the panel's root `.is-live`.
+            v.div { v =>
+                v.class("panel__quick")
+                let a = l.min_next()
+                let b = a + 4u64 * l.step
+                quick_button(a, mut v)
+                quick_button(b, mut v)
+            }
+        }
+
+        // Bid history, newest first, at most 8 rows. Keyed by position from the start, so a new
+        // bid is one inserted row in the patch, not eight rewritten ones.
+        v.ol { v =>
+            v.class("panel__history")
+            let n = l.bids.len()
+            let shown: u64 = 0u64
+            loop (i: u64 = n) {
+                if i == 0u64 || shown == 8u64 { break }
+                let b = l.bids[i - 1u64]
+                v.li { v =>
+                    v.key("bid-${i}")
+                    v.class(if i == n { "is-top" } else { "" })
+                    v.span { v => v.text(b.nick) }
+                    v.span { v => v.text("🪙 ${b.amount}") }
+                }
+                shown += 1u64
+                continue(i - 1u64)
+            }
+        }
+
+        v.p { v =>
+            v.class("panel__watchers")
+            v.text(if watchers == 1u64 { "👀 only you are watching" } else { "👀 $watchers people watching" })
+        }
+    }
+}
+
+priv fn quick_button(amount: u64, mut v: web.View<PanelMsg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("btn")
+        v.on_click(.Quick(amount))
+        v.text("Bid 🪙 $amount")
+    }
+}

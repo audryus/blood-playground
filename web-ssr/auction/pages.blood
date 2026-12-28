@@ -1,0 +1,227 @@
+/// Every page of the site, rendered on the server for each request.
+///
+/// A page is a `web.View` (a flat list of nodes built by nested closures) turned into a full HTML
+/// document by `web.Document`. blood-web picks how much JavaScript a page needs from what the view
+/// contains, its *tier*:
+/// - only elements and text (no events, no islands): tier 0, **no script tag at all** (`/about`);
+/// - an island (`View.island_of`): tier "Wasm", so `<script src="/blood-dom.js">` is added and the
+///   island loads its own `.wasm` (the catalog and the lot page, for the clocks).
+/// The lot page also asks for `/live.js` itself, which connects the live bid panel.
+///
+/// Static pages use `web.NoMsg` as their message type: they have no events of their own.
+namespace auction
+
+/// Where the browser finds the island module and the runtime (served from `static/`).
+pub const COUNTDOWN_WASM: str = "/countdown.wasm"
+
+/// The page frame shared by every page: header with the navigation, `<main>`, footer.
+priv fn frame(active: str, mut v: web.View<web.NoMsg>, body: (mut web.View<web.NoMsg>) -> ()) {
+    v.header { v =>
+        v.class("top")
+        v.a("/") { v =>
+            v.class("brand")
+            v.text("🔨 Blood & Gavel")
+        }
+        v.nav { v =>
+            nav_link("/", "Catalog", active, mut v)
+            nav_link("/about", "How it works", active, mut v)
+        }
+    }
+    v.main_el { v =>
+        body(mut v)
+    }
+    v.footer { v =>
+        v.class("foot")
+        v.text("Server-rendered by Blood + blood-web. No framework in the browser.")
+    }
+}
+
+priv fn nav_link(href: str, label: str, active: str, mut v: web.View<web.NoMsg>) {
+    v.a(href) { v =>
+        if href == active { v.attr("aria-current", "page") }
+        v.text(label)
+    }
+}
+
+/// The `<head>` every page shares.
+priv fn head(title: str) -> web.Head {
+    let h = web.Head.new(title)
+    h.meta("viewport", "width=device-width, initial-scale=1")
+    h.stylesheet("/style.css")
+    h
+}
+
+/// A countdown island for lot `l`. The server draws its first frame now (`countdown.draw`), and
+/// writes the seconds left into `data-bw-state`, so the browser resumes from the same number.
+/// `.Visible` means the wasm is only fetched once the clock scrolls into view.
+priv fn clock(l: Lot, now_ms: u64, mut v: web.View<web.NoMsg>) {
+    v.island_of<web.NoMsg, countdown.State, countdown.Msg>(
+        web.IslandSpec {
+            name: "countdown",
+            src: COUNTDOWN_WASM,
+            trigger: .Visible,
+            state: "${l.secs_left(now_ms)}",
+            class_name: "clock-host",
+        },
+        countdown.init_state,
+        countdown.draw,
+    )
+}
+
+/// `/`: the catalog. One card per lot, each with a live clock island.
+pub fn page_catalog(h: House, now_ms: u64) -> str {
+    let v = web.View.new<web.NoMsg>()
+    frame("/", mut v) { v =>
+        v.section { v =>
+            v.class("hero")
+            v.h1 { v => v.text("Today's lots") }
+            v.p { v => v.text("Every page here is HTML made by the server. Open a lot to bid; open it in two windows to see the bids arrive live.") }
+        }
+        v.ul { v =>
+            v.class("grid")
+            for i in 0..h.lots.len() {
+                let l = h.lots[i]
+                v.li { v =>
+                    v.key("lot-${l.id}")
+                    v.class(if l.secs_left(now_ms) > 0i64 { "card" } else { "card is-closed" })
+                    v.a("/lot/${l.id}") { v =>
+                        v.class("card__link")
+                        v.span { v =>
+                            v.class("card__emoji")
+                            v.aria_hidden()
+                            v.text(l.emoji)
+                        }
+                        v.h2 { v => v.text(l.title) }
+                    }
+                    v.div { v =>
+                        v.class("card__meta")
+                        v.span { v =>
+                            v.class("card__price")
+                            v.text("🪙 ${l.price()}")
+                        }
+                        v.span { v => v.text(bids_label(l.bids.len())) }
+                        clock(l, now_ms, mut v)
+                    }
+                }
+            }
+        }
+    }
+    web.Document.from_view(head("Blood & Gavel: today's lots"), v).render()
+}
+
+priv fn bids_label(n: u64) -> str {
+    if n == 0u64 { "no bids" } else if n == 1u64 { "1 bid" } else { "$n bids" }
+}
+
+/// `/lot/{id}`: one lot. `panel_html` is the live panel, already rendered by the viewer's
+/// `LiveSession` (resumable HTML with `data-b` markers); `sid` names that session so `live.js`
+/// can open `/live/{sid}`. The lot must exist (`idx` comes from `House.index_of`).
+pub fn page_lot(h: House, idx: u64, now_ms: u64, sid: u64, panel_html: str) -> str {
+    let l = h.lots[idx]
+    let v = web.View.new<web.NoMsg>()
+    frame("", mut v) { v =>
+        v.p { v =>
+            v.class("crumbs")
+            v.a("/") { v =>
+                v.text("← All lots")
+            }
+        }
+        v.article { v =>
+            v.class("lot")
+            v.div { v =>
+                v.class("lot__art")
+                v.aria_hidden()
+                v.text(l.emoji)
+            }
+            v.div { v =>
+                v.class("lot__info")
+                v.h1 { v => v.text(l.title) }
+                v.p { v =>
+                    v.class("lot__blurb")
+                    v.text(l.blurb)
+                }
+                // A `div`, not a `p`: the clock island's host is a `div`, and HTML parsers close
+                // an open `<p>` when a `<div>` starts, which would break the layout.
+                v.div { v =>
+                    v.class("lot__facts")
+                    v.span { v => v.text("Starts at 🪙 ${l.start_price}") }
+                    v.span { v => v.text("Raise by 🪙 ${l.step} or more") }
+                    v.span { v =>
+                        v.text("Time left ")
+                        clock(l, now_ms, mut v)
+                    }
+                }
+                // The live panel. `live.js` reads `data-sid` and calls `connectLive` on this div.
+                v.div { v =>
+                    v.id("live")
+                    v.class("live-root")
+                    v.data("sid", "$sid")
+                    v.raw_html(web.SafeHtml.raw_trusted(panel_html.clone()))
+                }
+            }
+        }
+    }
+    let hd = head("${l.title}: Blood & Gavel")
+    hd.module_script("/live.js")
+    web.Document.from_view(move hd, v).render()
+}
+
+/// `/about`: explains the demo. It has no islands and no events, so blood-web ships it as plain
+/// HTML with **no script at all**. The reset button is an ordinary form.
+pub fn page_about() -> str {
+    let v = web.View.new<web.NoMsg>()
+    frame("/about", mut v) { v =>
+        v.article { v =>
+            v.class("prose")
+            v.h1 { v => v.text("How this page works") }
+            v.p { v => v.text("This page is tier 0: the server sent HTML and CSS, and not one byte of JavaScript. View the source and look for a script tag; there is none.") }
+            v.h2 { v => v.text("Three kinds of page in one app") }
+            v.ul { v =>
+                v.li { v =>
+                    v.strong { v => v.text("Plain HTML. ") }
+                    v.text("This page. Rendered per request by Blood, nothing runs in the browser.")
+                }
+                v.li { v =>
+                    v.strong { v => v.text("Islands. ") }
+                    v.text("The clocks on the catalog. The server draws them, then a small WebAssembly module, also written in Blood, wakes each one up and ticks it every second.")
+                }
+                v.li { v =>
+                    v.strong { v => v.text("Live. ") }
+                    v.text("The bid panel on a lot page. The state stays on the server. Clicks go up as small POSTs, and DOM patches come down over Server-Sent Events, so every open window sees a bid as it happens.")
+                }
+            }
+            v.h2 { v => v.text("And without JavaScript?") }
+            v.p { v => v.text("The bid panel is a real form. Turn JavaScript off and bid anyway: the browser posts the form, the server answers with a redirect, and the page comes back with your bid in it.") }
+            v.h2 { v => v.text("Start over") }
+            v.form { v =>
+                v.attr("method", "post")
+                v.attr("action", "/reset")
+                v.p { v => v.text("Puts every lot back on sale with fresh deadlines and no bids.") }
+                v.button { v =>
+                    v.type_attr("submit")
+                    v.class("btn")
+                    v.text("Reset the auction")
+                }
+            }
+        }
+    }
+    web.Document.from_view(head("How it works: Blood & Gavel"), v).render()
+}
+
+/// Any unknown path.
+pub fn page_not_found() -> str {
+    let v = web.View.new<web.NoMsg>()
+    frame("", mut v) { v =>
+        v.section { v =>
+            v.class("hero")
+            v.h1 { v => v.text("Nothing under this hammer") }
+            v.p { v =>
+                v.text("That page does not exist. ")
+                v.a("/") { v =>
+                    v.text("Back to the catalog")
+                }
+            }
+        }
+    }
+    web.Document.from_view(head("Not found: Blood & Gavel"), v).render()
+}
