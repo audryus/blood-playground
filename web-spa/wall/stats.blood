@@ -1,0 +1,78 @@
+/// The server's whole state (`Wall`) and the statistics it publishes at `GET /api/stats`.
+///
+/// `Stats` derives `std.Json`: the server encodes it with `std.json.encode` and the wasm app
+/// decodes the very same type with `std.json.decode`. One definition, both ends.
+namespace wall
+
+/// One row of the "top painters" table.
+@derive(Eq, Show, std.Json)
+pub struct Painter {
+    pub nick: str
+    pub count: u64
+}
+
+/// The JSON body of `GET /api/stats`.
+@derive(Eq, Show, std.Json)
+pub struct Stats {
+    /// Cells on the board.
+    pub cells: u64
+    /// Cells that are not paper right now.
+    pub painted: u64
+    /// Accepted paints since the server started (repaints included).
+    pub paints: u64
+    /// Open WebSockets.
+    pub online: u64
+    /// Cells per colour, indexed like `palette()`.
+    pub colors: Vec<u64>
+    /// Busiest painters, most paints first, at most `TOP_PAINTERS`.
+    pub top: Vec<Painter>
+}
+
+/// Most nicknames the score table remembers; paints by newer names still count, unranked.
+pub const MAX_NICKS: u64 = 10_000
+
+/// Rows in `Stats.top`.
+pub const TOP_PAINTERS: u64 = 5
+
+/// Everything the server remembers. Kept in memory; a restart gives a blank wall.
+pub struct Wall {
+    pub board: Board
+    pub paints: u64
+    pub online: u64
+    /// Paints per nickname. Nicknames come from strangers, so the map is capped at `MAX_NICKS`
+    /// (std's `SecureMap` resists hash flooding, but needs randomness, and this package has no caps).
+    pub by_nick: Map<str, u64>
+}
+
+pub fn Wall.new() -> Wall {
+    Wall { board: Board.blank(), paints: 0, online: 0, by_nick: Map.new() }
+}
+
+/// Applies a paint. Returns whether the board changed; a paint that changes nothing is dropped
+/// (and not counted), so a held mouse button can't inflate anyone's score.
+pub fn Wall.apply(mut w: Wall, p: Paint) -> bool {
+    if !w.board.set(p.x, p.y, p.color) { return false }
+    w.paints += 1
+    let n = w.by_nick.lookup(p.nick.clone()) ?? 0u64
+    if n > 0 || w.by_nick.len() < MAX_NICKS { w.by_nick.insert(p.nick.clone(), n + 1) }
+    true
+}
+
+/// A snapshot of the numbers, ready to encode.
+pub fn Wall.stats(w: Wall) -> Stats {
+    let top: Vec<Painter> = []
+    w.by_nick.for_each { nick, count => top.push(Painter { nick: nick.clone(), count }) }
+    // Most paints first; ties alphabetically so the order is stable between requests.
+    top.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) } else { a.nick.cmp(b.nick) }
+    }
+    let shown = if top.len() > TOP_PAINTERS { top.slice(0, TOP_PAINTERS) } else { top }
+    Stats {
+        cells: w.board.cells.len(),
+        painted: w.board.painted(),
+        paints: w.paints,
+        online: w.online,
+        colors: w.board.color_counts(),
+        top: shown,
+    }
+}

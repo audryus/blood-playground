@@ -1,0 +1,179 @@
+/// Reducers: `init` (once), `on` (DOM events) and `notify` (everything the host tells us).
+///
+/// Each returns whether the view may have changed; blood-web redraws and diffs only then.
+/// Effects (history, fetch, storage, sending on the WebSocket) are not done here: they are
+/// queued on `cmds` and blood-dom.js carries them out after the reducer returns.
+namespace client
+
+/// Runs once when the island mounts.
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    // Back/forward buttons: the browser tells us the new URL, we pick the route.
+    cmds.subscribe(REQ_POPSTATE, "popstate")
+    // The saved nickname, if any (answered later in `notify`).
+    cmds.storage_get(REQ_NICK, NICK_KEY)
+    cmds.set_title(route_title(s.route))
+    // A deep link straight to /stats needs its data too.
+    if s.route == Route.Stats { start_stats(mut s, mut cmds) }
+}
+
+/// Switches page. The caller decides how history changes (push for a click, nothing for popstate).
+priv fn visit(mut s: State, to: Route, mut cmds: web.Cmds<Msg>) {
+    s.route = to
+    s.drawing = false
+    cmds.set_title(route_title(to))
+    if to == Route.Stats { start_stats(mut s, mut cmds) }
+}
+
+priv fn start_stats(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.stats_req += 1u32
+    s.stats = .Pending
+    cmds.fetch_get(s.stats_req, "/api/stats")
+}
+
+/// The cell under the pointer. blood-dom.js measures the coordinates against the element that
+/// has the handler (the board), and sends its size too, so this works at any zoom or width.
+pub fn cell_at(p: web.PointerEvent) -> Option<(u64, u64)> {
+    if p.width <= 0.0 || p.height <= 0.0 || p.x < 0.0 || p.y < 0.0 { return .None }
+    let x = (p.x / p.width * wall.WIDTH.to_f64()).to_u64()
+    let y = (p.y / p.height * wall.HEIGHT.to_f64()).to_u64()
+    if wall.cell_index(x, y).is_none() { return .None }
+    .Some((x, y))
+}
+
+/// Paints one cell here and sends it to the server. Painting is "optimistic": our board changes
+/// at once, and the server's echo (`px ...`) later confirms it. If someone else painted the
+/// same cell in between, their echo arrives after ours and both screens end up the same.
+priv fn paint_at(mut s: State, p: web.PointerEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if !s.synced || s.conn != Conn.Open { return false }
+    let .Some((x, y)) = cell_at(p) else { return false }
+    if !s.board.set(x, y, s.color) { return false }
+    let line = wall.paint_line(wall.Paint { x, y, color: s.color, nick: s.nick.clone() })
+    // Cmds.port hands a string to the hook on element #net: net.js sends it on the WebSocket.
+    cmds.port(NET_ID, line)
+    true
+}
+
+/// DOM events.
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Go(to) => {
+            // Ctrl/shift/middle clicks open a new tab like on any site: leave those alone.
+            if !web.ClickEvent.parse(ev.value).is_plain_left() { return false }
+            // Stop the browser from loading the page, then change the URL ourselves.
+            cmds.prevent_default()
+            if to == s.route { return false }
+            visit(mut s, to, mut cmds)
+            cmds.push_state(route_path(to))
+            cmds.scroll_to_y(0i32)
+            true
+        }
+        .Pick(c) => {
+            if s.color == c { return false }
+            s.color = c
+            true
+        }
+        .Down => {
+            let p = web.PointerEvent.parse(ev.value)
+            s.drawing = true
+            // Keep receiving moves even if the pointer leaves the board mid-stroke.
+            cmds.pointer_capture_sel("#board", p.pointer_id, true)
+            paint_at(mut s, p, mut cmds)
+        }
+        .Move => {
+            if !s.drawing { return false }
+            let p = web.PointerEvent.parse(ev.value)
+            // No button held (the "up" happened outside the window): stop drawing.
+            if p.buttons == 0u32 {
+                s.drawing = false
+                return false
+            }
+            paint_at(mut s, p, mut cmds)
+        }
+        .Up => {
+            s.drawing = false
+            false
+        }
+        .NickInput => {
+            s.nick_draft = ev.value.clone()
+            if wall.valid_nick(ev.value) {
+                s.nick = ev.value.clone()
+                cmds.storage_set(NICK_KEY, ev.value)
+            }
+            // Redraw either way: the hint under the box depends on the draft.
+            true
+        }
+        .Refresh => {
+            start_stats(mut s, mut cmds)
+            true
+        }
+    }
+}
+
+/// A message from net.js (`ctx.push(event, data)` arrives as a `Port` event).
+priv fn from_net(mut s: State, event: str, data: str) -> bool {
+    if event == "status" {
+        s.conn = if data == "open" { .Open } else if data == "closed" { .Closed } else { .Connecting }
+        // A dropped socket may have missed paints: wait for the fresh snapshot.
+        if s.conn != Conn.Open { s.synced = false }
+        return true
+    }
+    if event == "online" {
+        s.online = std.num.parse_u64(data) ?? s.online
+        return true
+    }
+    if event == "feed" {
+        let .Some(.Px(p)) = wall.parse_server(data) else { return false }
+        s.feed_seq += 1
+        // Newest first, at most FEED_MAX lines.
+        let next: Vec<FeedLine> = [FeedLine { seq: s.feed_seq, paint: p }]
+        for i in 0..std.num.min(s.feed.len(), FEED_MAX - 1) { next.push(s.feed[i].clone()) }
+        s.feed = next
+        return true
+    }
+    if event == "ws" {
+        match wall.parse_server(data) {
+            .Some(.Snap(b)) => {
+                s.board = b
+                s.synced = true
+                return true
+            }
+            .Some(.Px(p)) => return s.board.set(p.x, p.y, p.color),
+            .None => return false,
+        }
+    }
+    false
+}
+
+/// Host events: popstate, fetch replies, storage replies, and the hook's messages.
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .PopState(target) => {
+            let to = route_of(target)
+            if to == s.route { return false }
+            visit(mut s, to, mut cmds)
+            true
+        }
+        .FetchOk(id, reply) if id == s.stats_req => {
+            if reply.status != 200u32 {
+                s.stats = .Failed("The server answered ${reply.status}.")
+                return true
+            }
+            s.stats = try { .Ready(std.json.decode<wall.Stats>(reply.body)?) } catch {
+                std.json.Bad { .. } => .Failed("The server sent stats this version cannot read."),
+            }
+            true
+        }
+        .FetchErr(id, why) if id == s.stats_req => {
+            s.stats = .Failed("Could not reach the server: $why")
+            true
+        }
+        .Storage(id, value) if id == REQ_NICK => {
+            if !wall.valid_nick(value) { return false }
+            s.nick = value.clone()
+            s.nick_draft = value.clone()
+            true
+        }
+        .Port(p) if p.id == NET_ID => from_net(mut s, p.event, p.data),
+        _ => false,
+    }
+}

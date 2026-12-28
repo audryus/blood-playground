@@ -1,0 +1,163 @@
+/* Pixel wall: one stylesheet, no framework, no build step. */
+
+:root {
+  --bg: #15161c;
+  --panel: #1e2029;
+  --panel-2: #262935;
+  --text: #ecebf3;
+  --muted: #9a9cb0;
+  --line: #333647;
+  --accent: #7cc4ff;
+  --ok: #5fd38d;
+  --warn: #f2c14e;
+  --err: #ff6b6b;
+  --radius: 12px;
+  color-scheme: dark;
+
+  /* The palette. Index order matches wall.palette() in wall/board.blood. */
+  --c-paper: #f4f1ea;
+  --c-ink: #1b1c22;
+  --c-red: #e5484d;
+  --c-orange: #f76b15;
+  --c-yellow: #ffd60a;
+  --c-green: #30a46c;
+  --c-blue: #0090ff;
+  --c-violet: #8e4ec6;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+a { color: var(--accent); }
+
+.c-paper { background: var(--c-paper); }
+.c-ink { background: var(--c-ink); }
+.c-red { background: var(--c-red); }
+.c-orange { background: var(--c-orange); }
+.c-yellow { background: var(--c-yellow); }
+.c-green { background: var(--c-green); }
+.c-blue { background: var(--c-blue); }
+.c-violet { background: var(--c-violet); }
+
+/* The shell's placeholder, shown until app.wasm has loaded. */
+.boot { display: grid; place-items: center; min-height: 60vh; color: var(--muted); }
+
+/* Header */
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0.85rem clamp(1rem, 4vw, 2.5rem);
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.brand { color: var(--text); font-weight: 700; font-size: 1.1rem; text-decoration: none; }
+.brand__mark { color: var(--accent); }
+.nav { display: flex; gap: 0.25rem; }
+.nav__link { color: var(--muted); text-decoration: none; padding: 0.3rem 0.7rem; border-radius: 999px; }
+.nav__link:hover { color: var(--text); background: var(--panel-2); }
+.nav__link.is-here { color: var(--bg); background: var(--accent); }
+
+.presence { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; color: var(--muted); font-size: 0.85rem; }
+.presence__count { padding-left: 0.6rem; border-left: 1px solid var(--line); }
+.dot { width: 0.6rem; height: 0.6rem; border-radius: 50%; display: inline-block; }
+.dot.is-open { background: var(--ok); box-shadow: 0 0 0 3px rgb(95 211 141 / 0.2); }
+.dot.is-wait { background: var(--warn); animation: blink 1s infinite; }
+.dot.is-closed { background: var(--err); }
+@keyframes blink { 50% { opacity: 0.3; } }
+
+.page { max-width: 1200px; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 2.5rem) 3rem; }
+.foot { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 1rem; }
+.hint { color: var(--muted); }
+.error { color: var(--err); }
+
+/* The wall */
+
+.wall-layout { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 1.5rem; align-items: start; }
+@media (max-width: 900px) { .wall-layout { grid-template-columns: 1fr; } }
+
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; margin-bottom: 1rem; }
+.swatches { display: flex; gap: 0.4rem; }
+.swatch {
+  width: 2rem; height: 2rem;
+  border-radius: 8px;
+  border: 2px solid var(--line);
+  cursor: pointer;
+  transition: transform 0.1s;
+}
+.swatch:hover { transform: translateY(-2px); }
+.swatch.is-picked { border-color: var(--text); transform: scale(1.12); box-shadow: 0 0 0 3px rgb(124 196 255 / 0.35); }
+
+.nick { display: flex; align-items: center; gap: 0.5rem; color: var(--muted); }
+.nick input {
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 0.35rem 0.6rem; font: inherit; width: 11rem;
+}
+.nick input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.nick__hint { flex-basis: 100%; margin: 0; color: var(--warn); font-size: 0.85rem; }
+
+/* 40 x 24 cells; the board keeps that ratio at any width. */
+.board {
+  display: grid;
+  grid-template-columns: repeat(40, 1fr);
+  aspect-ratio: 40 / 24;
+  width: 100%;
+  border-radius: var(--radius);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  cursor: crosshair;
+  touch-action: none;      /* a finger paints instead of scrolling */
+  user-select: none;
+  background: var(--c-paper);
+}
+.board.is-idle { opacity: 0.55; cursor: progress; }
+.cell { display: block; box-shadow: inset 0 0 0 0.5px rgb(0 0 0 / 0.06); }
+
+/* Feed */
+
+.feed { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem; }
+.feed h2 { font-size: 0.95rem; margin: 0 0 0.5rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.feed ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.35rem; }
+.feed__line { display: flex; align-items: center; gap: 0.4rem; font-size: 0.88rem; animation: slide 0.25s ease-out; }
+.chip { width: 0.8rem; height: 0.8rem; border-radius: 3px; flex: none; border: 1px solid var(--line); }
+@keyframes slide { from { opacity: 0; transform: translateY(-4px); } }
+
+/* Stats */
+
+.stats__head { display: flex; align-items: center; justify-content: space-between; }
+.btn {
+  background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 0.4rem 0.9rem; font: inherit; cursor: pointer;
+}
+.btn:hover { border-color: var(--accent); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin: 1rem 0 2rem; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem 1.2rem; }
+.tile__value { font-size: 1.8rem; font-weight: 700; }
+.tile__label { color: var(--muted); }
+
+.bars { list-style: none; padding: 0; margin: 0 0 2rem; display: grid; gap: 0.5rem; max-width: 640px; }
+.bar { display: grid; grid-template-columns: 5rem 1fr 3rem; align-items: center; gap: 0.75rem; }
+.bar__name { color: var(--muted); }
+.bar__track { height: 0.9rem; background: var(--panel-2); border-radius: 999px; overflow: hidden; }
+.bar__fill { display: block; height: 100%; border-radius: 999px; transition: width 0.3s; }
+.bar__count { text-align: right; font-variant-numeric: tabular-nums; }
+
+.leaders { padding-left: 1.4rem; }
+
+/* About */
+
+.about { max-width: 70ch; }
+.about li { margin-bottom: 0.4rem; }
+code { background: var(--panel-2); padding: 0.1rem 0.35rem; border-radius: 5px; }

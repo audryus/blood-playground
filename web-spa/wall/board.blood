@@ -1,0 +1,112 @@
+/// The board: a fixed grid of cells, each holding one palette index.
+///
+/// Both the browser (inside the wasm app) and the server keep a `Board`. The server's copy is the
+/// truth; the browser's copy is a mirror it keeps in step from the WebSocket messages.
+namespace wall
+
+/// Cells across.
+pub const WIDTH: u64 = 40
+/// Cells down.
+pub const HEIGHT: u64 = 24
+
+/// One colour of the palette: its CSS class suffix and a human name.
+pub struct Swatch {
+    pub css: str
+    pub name: str
+}
+
+/// The palette. Index 0 is the blank paper; painting with it works as an eraser.
+/// Each name doubles as a CSS class (`.c-red` ...), see static/style.css.
+pub fn palette() -> Vec<Swatch> {
+    [
+        Swatch { css: "paper", name: "paper" },
+        Swatch { css: "ink", name: "ink" },
+        Swatch { css: "red", name: "red" },
+        Swatch { css: "orange", name: "orange" },
+        Swatch { css: "yellow", name: "yellow" },
+        Swatch { css: "green", name: "green" },
+        Swatch { css: "blue", name: "blue" },
+        Swatch { css: "violet", name: "violet" },
+    ]
+}
+
+/// How many colours there are (the length of `palette()`).
+pub const COLORS: u64 = 8
+
+/// Name of colour `c`, or "?" for an index outside the palette.
+pub fn color_name(c: u8) -> str {
+    let p = palette()
+    let .Some(s) = p.get_cloned(c.to_u64()) else { return "?" }
+    s.name
+}
+
+/// The grid, row by row: cell (x, y) lives at `y * WIDTH + x`.
+@derive(Eq, Show)
+pub struct Board {
+    pub cells: Vec<u8>
+}
+
+/// A blank board (every cell is paper).
+pub fn Board.blank() -> Board {
+    Board { cells: Vec.filled(WIDTH * HEIGHT, 0u8) }
+}
+
+/// Index of (x, y), or `None` when it falls off the board.
+pub fn cell_index(x: u64, y: u64) -> Option<u64> {
+    if x >= WIDTH || y >= HEIGHT { return .None }
+    .Some(y * WIDTH + x)
+}
+
+/// Colour at (x, y); paper for anything off the board.
+pub fn Board.at(b: Board, x: u64, y: u64) -> u8 {
+    let .Some(i) = cell_index(x, y) else { return 0u8 }
+    b.cells[i]
+}
+
+/// Sets (x, y) to `c`. Returns whether anything changed, so callers can skip no-op repaints
+/// (dragging over a cell that already has the colour sends nothing).
+pub fn Board.set(mut b: Board, x: u64, y: u64, c: u8) -> bool {
+    let .Some(i) = cell_index(x, y) else { return false }
+    if c.to_u64() >= COLORS || b.cells[i] == c { return false }
+    b.cells[i] = c
+    true
+}
+
+/// Cells that are not paper.
+pub fn Board.painted(b: Board) -> u64 {
+    let n: u64 = 0
+    for c in b.cells {
+        if c != 0u8 { n += 1 }
+    }
+    n
+}
+
+/// How many cells hold each colour, indexed like `palette()`.
+pub fn Board.color_counts(b: Board) -> Vec<u64> {
+    let counts = Vec.filled(COLORS, 0u64)
+    for c in b.cells {
+        let i = c.to_u64()
+        if i < COLORS { counts[i] += 1 }
+    }
+    counts
+}
+
+/// The whole board as one digit per cell ("0012..."). Small enough to send on connect:
+/// 960 bytes for 40 x 24.
+pub fn Board.encode(b: Board) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.cells.len())
+    for c in b.cells { out.push_byte('0' + c) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The reverse of `encode`. Rejects a wrong length or a digit outside the palette.
+pub fn Board.decode(s: str) -> Option<Board> {
+    if s.len() != WIDTH * HEIGHT { return .None }
+    let cells: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let d = s.byte(i)
+        if d < '0' || (d - '0').to_u64() >= COLORS { return .None }
+        cells.push(d - '0')
+    }
+    .Some(Board { cells })
+}

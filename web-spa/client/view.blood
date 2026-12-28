@@ -1,0 +1,367 @@
+/// Drawing: state in, `web.View` out. blood-web diffs it against the last frame and sends the
+/// browser only the changes (one cell's class when someone paints, for example).
+namespace client
+
+/// The whole app. Header and the net hook stay put on every route; only `main` changes.
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("app")
+        // The bridge to the network. An empty element whose `data-bw-hook-src` makes blood-dom.js
+        // import /net.js and call its `mounted(el, ctx)`. It is drawn on every route, so the
+        // WebSocket stays open while you move between pages: one of the perks of an SPA.
+        v.div { v =>
+            v.id(NET_ID)
+            v.hook_src("net", "/net.js")
+            v.aria_hidden()
+        }
+        draw_header(s, mut v)
+        v.main_el { v =>
+            v.class("page")
+            match s.route {
+                .Wall => draw_wall_page(s, mut v),
+                .Stats => draw_stats_page(s, mut v),
+                .About => draw_about_page(mut v),
+                .NotFound => draw_not_found(mut v),
+            }
+        }
+        v.footer { v =>
+            v.class("foot")
+            v.text("Blood + blood-web · one WebAssembly module · state lives in the server's memory")
+        }
+    }
+}
+
+/// An in-app link: a real `<a href>` (so it can be opened in a new tab, copied, crawled), whose
+/// plain left click is turned into a client-side route change by `on(.Go(..))`.
+priv fn draw_link(to: Route, current: Route, label: str, mut v: web.View<Msg>) {
+    v.a(route_path(to)) { v =>
+        if to == current {
+            v.class("nav__link is-here")
+            v.attr("aria-current", "page")
+        } else {
+            v.class("nav__link")
+        }
+        v.on_click(.Go(to))
+        v.text(label)
+    }
+}
+
+priv fn draw_header(s: State, mut v: web.View<Msg>) {
+    v.header { v =>
+        v.class("top")
+        v.a("/") { v =>
+            v.class("brand")
+            v.on_click(.Go(.Wall))
+            v.span { v =>
+                v.class("brand__mark")
+                v.aria_hidden()
+                v.text("▦")
+            }
+            v.text(" Pixel wall")
+        }
+        v.nav { v =>
+            v.class("nav")
+            draw_link(.Wall, s.route, "Wall", mut v)
+            draw_link(.Stats, s.route, "Stats", mut v)
+            draw_link(.About, s.route, "About", mut v)
+        }
+        draw_presence(s, mut v)
+    }
+}
+
+/// The connection dot and the online count. The count comes over SSE; the dot follows the
+/// WebSocket. They are separate connections, so they can disagree for a moment.
+priv fn draw_presence(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("presence")
+        v.attr("aria-live", "polite")
+        let (cls, label) = match s.conn {
+            .Open => ("dot is-open", "live"),
+            .Connecting => ("dot is-wait", "connecting…"),
+            .Closed => ("dot is-closed", "offline, retrying"),
+        }
+        v.span { v =>
+            v.class(cls)
+            v.aria_hidden()
+        }
+        v.span { v => v.text(label) }
+        v.span { v =>
+            v.class("presence__count")
+            let who = if s.online == 1 { "1 painter online" } else { "${s.online} painters online" }
+            v.text(who)
+        }
+    }
+}
+
+// ── The wall ─────────────────────────────────────────────────────────────────
+
+priv fn draw_wall_page(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("wall-layout")
+        v.section { v =>
+            v.class("canvas")
+            draw_toolbar(s, mut v)
+            draw_board(s, mut v)
+            if !s.synced {
+                v.p { v =>
+                    v.class("hint")
+                    v.text("Waiting for the board from the server…")
+                }
+            }
+        }
+        draw_feed(s, mut v)
+    }
+}
+
+priv fn draw_toolbar(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("toolbar")
+        v.div { v =>
+            v.class("swatches")
+            v.role("radiogroup")
+            v.aria_label("Brush colour")
+            let pal = wall.palette()
+            for i in 0..pal.len() {
+                let c = i.to_u8()
+                v.button { v =>
+                    v.key("sw-$i")
+                    v.type_attr("button")
+                    v.role("radio")
+                    v.attr("aria-checked", if c == s.color { "true" } else { "false" })
+                    v.title_attr(pal[i].name)
+                    v.aria_label(pal[i].name)
+                    v.class(if c == s.color { "swatch c-${pal[i].css} is-picked" } else { "swatch c-${pal[i].css}" })
+                    v.on_click(.Pick(c))
+                }
+            }
+        }
+        v.label { v =>
+            v.class("nick")
+            v.span { v => v.text("Your name") }
+            v.input { v =>
+                v.name_attr("nick")
+                v.attr("maxlength", "16")
+                v.attr("autocomplete", "nickname")
+                v.attr("spellcheck", "false")
+                // `prop_str` sets the live `value` property (not the attribute), which is what
+                // keeps a typed-in box and the state in step.
+                v.prop_str("value", s.nick_draft)
+                v.on_input(.NickInput)
+            }
+        }
+        if s.nick_draft != s.nick {
+            v.p { v =>
+                v.class("nick__hint")
+                v.text("Letters, digits, - and _ only (1 to 16). Still painting as ${s.nick}.")
+            }
+        }
+    }
+}
+
+/// 960 cells. Each is a `<span>` whose class names its colour; a paint changes one class.
+/// Pointer events are on the board itself, not on every cell: one listener, and the cell is
+/// worked out from the coordinates (`cell_at`).
+priv fn draw_board(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("board")
+        v.class(if s.synced && s.conn == Conn.Open { "board" } else { "board is-idle" })
+        v.role("img")
+        v.aria_label("The shared pixel wall, ${s.board.painted()} cells painted")
+        v.on_pointer_down(.Down)
+        v.on_pointer_move(.Move)
+        v.on_pointer_up(.Up)
+        v.on_pointer_cancel(.Up)
+        let pal = wall.palette()
+        for i in 0..s.board.cells.len() {
+            let c = s.board.cells[i].to_u64()
+            v.span { v => v.class("cell c-${pal[c].css}") }
+        }
+    }
+}
+
+priv fn draw_feed(s: State, mut v: web.View<Msg>) {
+    v.aside { v =>
+        v.class("feed")
+        v.h2 { v => v.text("Just painted") }
+        if s.feed.is_empty() {
+            v.p { v =>
+                v.class("hint")
+                v.text("Nothing yet. Open this page in a second window and paint in both.")
+            }
+            return
+        }
+        v.ol { v =>
+            for line in s.feed {
+                let p = line.paint
+                v.li { v =>
+                    // Keys let the list slide: new lines are inserted, old ones just move.
+                    v.key("f-${line.seq}")
+                    v.class("feed__line")
+                    v.span { v =>
+                        v.class("chip c-${wall.palette()[p.color.to_u64()].css}")
+                        v.aria_hidden()
+                    }
+                    v.strong { v => v.text(p.nick) }
+                    v.text(" painted ${wall.color_name(p.color)} at ${p.x},${p.y}")
+                }
+            }
+        }
+    }
+}
+
+// ── Stats ────────────────────────────────────────────────────────────────────
+
+priv fn draw_stats_page(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("stats")
+        v.div { v =>
+            v.class("stats__head")
+            v.h1 { v => v.text("Stats") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn")
+                v.on_click(.Refresh)
+                v.text("Refresh")
+            }
+        }
+        v.p { v =>
+            v.class("hint")
+            v.text("Fetched from GET /api/stats when this page opens. The JSON is decoded into the same Blood type the server encoded.")
+        }
+        match s.stats {
+            .Idle => (),
+            .Pending => v.p { v =>
+                v.class("hint")
+                v.text("Loading…")
+            },
+            .Failed(why) => v.p { v =>
+                v.class("error")
+                v.text(why)
+            },
+            .Ready(st) => draw_stats(st, mut v),
+        }
+    }
+}
+
+priv fn draw_number(label: str, value: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("tile")
+        v.div { v =>
+            v.class("tile__value")
+            v.text(value)
+        }
+        v.div { v =>
+            v.class("tile__label")
+            v.text(label)
+        }
+    }
+}
+
+/// Percent of `part` in `whole`, as text for a CSS width ("37.5%").
+pub fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0%" }
+    let tenths = part * 1000 / whole
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn draw_stats(st: wall.Stats, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("tiles")
+        draw_number("cells painted", "${st.painted} / ${st.cells}", mut v)
+        draw_number("paints since start", "${st.paints}", mut v)
+        draw_number("painters online", "${st.online}", mut v)
+    }
+    v.h2 { v => v.text("Colours on the wall") }
+    v.ul { v =>
+        v.class("bars")
+        let pal = wall.palette()
+        for i in 0..st.colors.len() {
+            if i >= pal.len() { break }
+            v.li { v =>
+                v.class("bar")
+                v.span { v =>
+                    v.class("bar__name")
+                    v.text(pal[i].name)
+                }
+                v.span { v =>
+                    v.class("bar__track")
+                    v.span { v =>
+                        v.class("bar__fill c-${pal[i].css}")
+                        v.style_attr("width: ${percent(st.colors[i], st.cells)}")
+                    }
+                }
+                v.span { v =>
+                    v.class("bar__count")
+                    v.text("${st.colors[i]}")
+                }
+            }
+        }
+    }
+    v.h2 { v => v.text("Busiest painters") }
+    if st.top.is_empty() {
+        v.p { v =>
+            v.class("hint")
+            v.text("Nobody has painted yet.")
+        }
+        return
+    }
+    v.ol { v =>
+        v.class("leaders")
+        for p in st.top {
+            v.li { v =>
+                v.strong { v => v.text(p.nick) }
+                v.text(if p.count == 1 { " · 1 paint" } else { " · ${p.count} paints" })
+            }
+        }
+    }
+}
+
+// ── About and 404 ────────────────────────────────────────────────────────────
+
+priv fn draw_about_page(mut v: web.View<Msg>) {
+    v.article { v =>
+        v.class("about")
+        v.h1 { v => v.text("How this page works") }
+        v.p { v =>
+            v.text("The server answered this URL with a nearly empty HTML page. Everything you see was drawn by one WebAssembly module, written in Blood. Clicking Wall, Stats or About doesn't load a page: the module changes the address bar and redraws.")
+        }
+        v.ul { v =>
+            v.li { v =>
+                v.strong { v => v.text("WebSocket ") }
+                v.text("(/ws) carries paints both ways: yours to the server, everyone's back to you.")
+            }
+            v.li { v =>
+                v.strong { v => v.text("Server-Sent Events ") }
+                v.text("(/events) push the online count and the activity feed, one way, server to browser.")
+            }
+            v.li { v =>
+                v.strong { v => v.text("fetch ") }
+                v.text("(/api/stats) loads the numbers on the Stats page as JSON.")
+            }
+        }
+        v.p { v =>
+            v.text("blood-web has no WebSocket client of its own, so a small JavaScript hook (net.js) opens both connections and hands every message to the Blood module. Compare with ")
+            v.code { v => v.text("../web-ssr") }
+            v.text(", where the server renders every page.")
+        }
+        v.p { v =>
+            v.text("blood-web itself: ")
+            // An external link has no on_click: the browser follows it like any link.
+            v.a("https://github.com/anomalyco/blood-web") { v => v.text("github.com/anomalyco/blood-web") }
+        }
+    }
+}
+
+priv fn draw_not_found(mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("about")
+        v.h1 { v => v.text("Nothing here") }
+        v.p { v =>
+            v.text("The server sent the app for this address anyway (that's how SPAs work), and the app doesn't know it. ")
+            v.a("/") { v =>
+                v.on_click(.Go(.Wall))
+                v.text("Back to the wall")
+            }
+        }
+    }
+}

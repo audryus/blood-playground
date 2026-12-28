@@ -1,0 +1,174 @@
+/// The WebSocket side.
+///
+/// `pkg/http` does the handshake (routes.blood answers `101 Switching Protocols`), then hands
+/// the raw socket over in `on_upgrade`. From there on the socket is ours. `pkg/http` gives us the
+/// frame codec (`ws_decode_frame` / `ws_encode_frame`) but no WebSocket server loop, so here is a
+/// small one:
+///
+/// - `on_upgrade` runs on the HTTP reactor. It drops the socket into the `Inbox` and returns.
+/// - `ws_loop` runs in its own task. Every few milliseconds it adopts new sockets from the inbox,
+///   reads whatever arrived on each (non-blocking), applies paints, and broadcasts the results.
+///
+/// One task owning every socket means no locks around them. Polling every 10 ms is simple and
+/// plenty for a demo; a production server would wait on the sockets with epoll / io_uring
+/// instead (see ../uringtcp in this repo for that).
+namespace server
+
+/// A socket on its way from the reactor to the WebSocket task. `buffered` holds any bytes the
+/// HTTP parser already read past the handshake (a fast client may send its first frame early).
+pub struct WsJoin {
+    pub fd: std.os.Fd
+    pub buffered: std.bytes.Bytes
+}
+
+/// The hand-off point between the two threads.
+pub shareable service Inbox {
+    fn put(move j: WsJoin)
+    fn take() -> Vec<WsJoin>
+}
+
+/// Closes sockets that were handed over but never adopted (on shutdown).
+priv fn close_joins(move q: std.sync.Mutex<Vec<WsJoin>>) needs { std.sys.Net } {
+    let v = std.sync.Mutex.into_inner(move q)
+    v.drain_with { move j => std.sys.Net.close_quiet(move j.fd) }
+}
+
+/// A file descriptor must be closed exactly once, so `WsJoin` is moved, never copied: the
+/// vector is linear (`new_linear` / `push_linear`) and the compiler checks every path.
+pub layer Inbox.Memory: Inbox needs { std.sys.Net } {
+    let q: std.sync.Mutex<Vec<WsJoin>> = std.sync.Mutex.new(Vec.new_linear<WsJoin>())
+    defer close_joins(move q)
+
+    fn put(move j: WsJoin) {
+        q.with { mut v => v.push_linear(move j) }
+    }
+
+    fn take() -> Vec<WsJoin> {
+        q.with { mut v => std.mem.replace(mut v, Vec.new_linear<WsJoin>()) }
+    }
+}
+
+/// One open WebSocket.
+priv struct Peer {
+    fd: std.os.Fd
+    /// Bytes read but not yet decoded (a frame can arrive in pieces).
+    rx: std.bytes.Bytes
+    /// False once the socket closed or misbehaved; the loop then drops it.
+    alive: bool
+}
+
+/// Largest frame we accept. A paint line is about 20 bytes.
+priv const MAX_FRAME: u64 = 4096
+
+/// How long the loop sleeps between rounds.
+priv const POLL_MS: u64 = 10
+
+/// A text frame, as the server sends it (server frames are never masked).
+priv fn text_frame(line: str) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(line), .None)
+}
+
+/// Sends `frame`. A socket that refuses (closed, reset) is marked dead. "Would block" means its
+/// send buffer is full: we drop this one frame rather than stall everyone else.
+priv fn send_to(mut p: Peer, frame: [u8]) needs { std.sys.Net } {
+    if !p.alive { return }
+    let r = try { std.sys.Net.send(p.fd, frame)? }
+    if r is .Err(e) {
+        if !(e.kind is .WouldBlock) { p.alive = false }
+    }
+}
+
+/// Reads what arrived on `p` and appends the text lines to `incoming`.
+priv fn pump(mut p: Peer, mut incoming: Vec<str>) needs { std.sys.Net } {
+    let got = try { std.sys.Net.recv_upto(p.fd, mut p.rx, MAX_FRAME)? }
+    match got {
+        // 0 bytes: the other side closed the connection.
+        .Ok(0) => p.alive = false,
+        .Ok(_) => (),
+        .Err(e) => if !(e.kind is .WouldBlock) { p.alive = false },
+    }
+    // Decode every complete frame in the buffer; keep a partial one for the next round.
+    loop {
+        match http.ws_decode_frame(p.rx.view_of(), MAX_FRAME) {
+            .Frame { frame, consumed } => {
+                let rest = p.rx.view_of()[consumed..].to_vec()
+                p.rx.clear()
+                p.rx.push_bytes(rest)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    incoming.push(std.text.from_utf8_lossy(frame.payload))
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    send_to(mut p, http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None).view_of())
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    // Answer the close handshake, then forget the socket.
+                    send_to(mut p, http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload, .None).view_of())
+                    p.alive = false
+                    return
+                }
+            }
+            .Incomplete => return,
+            // Oversized or garbled: not a client we want to keep talking to.
+            .TooLarge { .. } => {
+                p.alive = false
+                return
+            }
+            .Malformed => {
+                p.alive = false
+                return
+            }
+        }
+    }
+}
+
+/// The WebSocket task. Runs until the server shuts down (its sleep is cancelled).
+pub fn ws_loop() needs { std.tasks.Tasks, std.sys.Net, Inbox, Canvas, http.SseHub } {
+    let peers = Vec.new_linear<Peer>()
+    loop {
+        // 1. Adopt new sockets; each gets the whole board straight away.
+        let joins = Inbox.take()
+        let joined: i64 = 0
+        // (The vector is linear, so it is drained even when empty; the snapshot is only built
+        // when someone is waiting for it.)
+        let snap = if joins.is_empty() { std.bytes.Bytes.new() } else { text_frame(Canvas.snapshot()) }
+        joins.drain_with { move j =>
+            let WsJoin { fd, buffered } = move j
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let p = Peer { fd: move fd, rx: move buffered, alive: true }
+            send_to(mut p, snap.view_of())
+            peers.push_linear(move p)
+            joined += 1
+        }
+
+        // 2. Read from everyone.
+        let incoming: Vec<str> = []
+        for i in 0..peers.len() { pump(mut peers[i], mut incoming) }
+
+        // 3. Apply paints. Each accepted one goes to every socket (the painter too, which
+        //    confirms it) and, as a feed line, to every SSE listener.
+        for line in incoming {
+            let .Some(px) = Canvas.paint(line) else { continue }
+            let frame = text_frame(px)
+            for i in 0..peers.len() { send_to(mut peers[i], frame.view_of()) }
+            let _ = http.SseHub.publish(SSE_TOPIC, http.SseFrame { event: "feed", data: px.clone() })
+        }
+
+        // 4. Drop dead sockets, closing each one exactly once.
+        let kept = Vec.new_linear<Peer>()
+        let left: i64 = 0
+        peers.drain_with { move p =>
+            if p.alive {
+                kept.push_linear(move p)
+            } else {
+                std.sys.Net.close_quiet(move p.fd)
+                left += 1
+            }
+        }
+        peers = move kept
+        if joined != left { publish_online(Canvas.adjust_online(joined - left)) }
+
+        // 5. Sleep. On shutdown the sleep is cancelled: close everything and return.
+        if (try std.tasks.sleep(std.time.millis(POLL_MS.to_i64()))).is_err() {
+            peers.drain_with { move p => std.sys.Net.close_quiet(move p.fd) }
+            return
+        }
+    }
+}

@@ -1,0 +1,20 @@
+/// Pixel wall: a single-page app (SPA) written in Blood with blood-web.
+///
+/// Three packages:
+/// - `wall`: the board, the palette and the tiny text protocol. Pure (no caps), shared by both
+///   sides, so the browser and the server can never disagree on what a message means.
+/// - `client`: the whole UI, compiled to one WebAssembly module. It routes on the client
+///   (`/`, `/stats`, `/about`), paints with the pointer, and talks to the server through a
+///   WebSocket (paints) and Server-Sent Events (who is online, the activity feed).
+/// - `server`: Blood's `pkg/http`. Answers every page URL with the same small HTML shell, serves
+///   the wasm, a JSON API, the WebSocket and the SSE stream.
+Workspace {
+    members: ["wall", "client", "server"]
+    // pkg/http reaches a few packages that need host access; these grants are the lines
+    // `blood pkg add http` prints. They are rooted at our direct dep, `http`, in `server`.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

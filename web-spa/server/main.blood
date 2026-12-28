@@ -1,0 +1,29 @@
+/// Starts the pixel wall server: `blood run server.main [-- PORT]` (default 8080).
+///
+/// The services, from the outside in:
+/// - `std.sys.Host`: real files, sockets and clock;
+/// - `std.tasks.PoolTasks`: lets us `fork` the WebSocket task;
+/// - `http.SseHub.Memory`: the registry of open SSE streams (both threads publish to it);
+/// - `Canvas.Memory`: the wall itself; `Inbox.Memory`: sockets handed to the WebSocket task;
+/// - `Routes`: our HTTP routes; no ticker, no worker threads, no proxying.
+///
+/// `scope { fork { ... } }` runs the WebSocket loop next to the HTTP server; when the server
+/// returns, `defer t.cancel()` stops the loop, and the scope waits for it to finish.
+namespace server
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port: u16 = if args.len() > 0 { (std.num.parse_u64(args[0]) ?? 8080u64).to_u16() } else { 8080u16 }
+        provide { http.SseHub.Memory(http.SseHubConfig {}), Canvas.Memory, Inbox.Memory } {
+            scope {
+                let t = fork { ws_loop() }
+                defer t.cancel()
+                provide { Routes, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+                    std.sys.Stdio.eprintln("▦ Pixel wall on http://127.0.0.1:$port")
+                    http.serve_exchange(port)?
+                }
+            }
+        }
+    }
+}

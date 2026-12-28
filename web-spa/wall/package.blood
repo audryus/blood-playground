@@ -1,0 +1,7 @@
+/// The shared core: board, palette, wire protocol and statistics. No host access at all.
+Package {
+    name: "wall"
+    src: "."
+    caps: []
+    test_caps: []
+}

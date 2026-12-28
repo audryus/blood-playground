@@ -1,0 +1,170 @@
+/// The app's state, its routes and its messages. No drawing and no effects in here.
+///
+/// The SPA idea in one sentence: the server sends the same HTML for every page, and this module
+/// decides what a URL means (`route_of`) and what the page shows (`draw`, in view.blood).
+namespace client
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum Route {
+    Wall
+    Stats
+    About
+    NotFound
+}
+
+priv const ROUTE_WALL: u32 = 0
+priv const ROUTE_STATS: u32 = 1
+priv const ROUTE_ABOUT: u32 = 2
+
+/// blood-web's router matches paths like "/items/:id"; ours are plain, but it still strips the
+/// `?query` and `#hash` for us.
+priv fn router() -> web.Router {
+    let r = web.Router.new()
+    r.add(ROUTE_WALL, "/")
+    r.add(ROUTE_STATS, "/stats")
+    r.add(ROUTE_ABOUT, "/about")
+    r
+}
+
+/// What a URL means. Anything unknown is `NotFound`; the server sent the shell for it anyway.
+pub fn route_of(target: str) -> Route {
+    let .Some(hit) = router().match_path(target) else { return .NotFound }
+    if hit.id == ROUTE_STATS { return .Stats }
+    if hit.id == ROUTE_ABOUT { return .About }
+    .Wall
+}
+
+/// The URL of a route (what the address bar shows after a click).
+pub fn route_path(r: Route) -> str {
+    match r {
+        .Wall => "/",
+        .Stats => "/stats",
+        .About => "/about",
+        .NotFound => "/404",
+    }
+}
+
+/// The browser tab title per route.
+pub fn route_title(r: Route) -> str {
+    match r {
+        .Wall => "Pixel wall",
+        .Stats => "Stats: Pixel wall",
+        .About => "About: Pixel wall",
+        .NotFound => "Not found: Pixel wall",
+    }
+}
+
+// ── State ────────────────────────────────────────────────────────────────────
+
+/// The WebSocket, as net.js reports it.
+@derive(Copy, Eq, Show)
+pub enum Conn {
+    Connecting
+    Open
+    Closed
+}
+
+/// The stats page's data, fetched from `/api/stats` each time the page opens.
+@derive(Eq, Show)
+pub enum Load {
+    Idle
+    Pending
+    Ready(wall.Stats)
+    Failed(str)
+}
+
+/// One line of the activity feed (from SSE).
+@derive(Eq, Show)
+pub struct FeedLine {
+    /// Grows forever; used as the list key so new lines slide in without redrawing old ones.
+    pub seq: u64
+    pub paint: wall.Paint
+}
+
+/// Lines kept in the feed.
+pub const FEED_MAX: u64 = 8
+
+pub struct State {
+    pub route: Route
+    /// Our mirror of the server's board; the first `snap` message fills it.
+    pub board: wall.Board
+    /// True once a `snap` arrived. Painting waits for it.
+    pub synced: bool
+    pub conn: Conn
+    /// Palette index of the brush.
+    pub color: u8
+    /// Name sent with each paint. Saved in localStorage.
+    pub nick: str
+    /// What is in the nickname box, valid or not.
+    pub nick_draft: str
+    /// Open WebSockets, as the server last said over SSE.
+    pub online: u64
+    pub feed: Vec<FeedLine>
+    pub feed_seq: u64
+    /// True between pointer-down and pointer-up on the board.
+    pub drawing: bool
+    pub stats: Load
+    /// The `req_id` of the newest stats fetch; older replies are ignored.
+    pub stats_req: u32
+}
+
+/// The default nickname until the browser's saved one arrives (or if there is none).
+pub const GUEST: str = "guest"
+
+/// Builds the first state from the island's state string, which the server sets to
+/// `path=<the URL that was asked for>`. That is how a deep link like /stats opens the right page.
+pub fn State.open(init: str) -> State {
+    let form = web.form_parse(init)
+    let path = form.get("path") ?? "/"
+    State {
+        route: route_of(path),
+        board: wall.Board.blank(),
+        synced: false,
+        conn: .Connecting,
+        color: 1u8,
+        nick: GUEST,
+        nick_draft: GUEST,
+        online: 0,
+        feed: [],
+        feed_seq: 0,
+        drawing: false,
+        stats: .Idle,
+        stats_req: STATS_REQ_FIRST,
+    }
+}
+
+// ── Messages ─────────────────────────────────────────────────────────────────
+
+/// Everything the page can send to `on` (update.blood).
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    /// A click on an in-app link.
+    Go(Route)
+    /// A palette swatch.
+    Pick(u8)
+    /// Pointer down / move / up on the board.
+    Down
+    Move
+    Up
+    /// A keystroke in the nickname box.
+    NickInput
+    /// The stats page's "refresh" button.
+    Refresh
+}
+
+// ── Effect ids ───────────────────────────────────────────────────────────────
+
+/// `req_id`s tell replies apart: the popstate subscription, the saved nickname, and fetches.
+pub const REQ_POPSTATE: u32 = 1
+pub const REQ_NICK: u32 = 2
+/// Stats fetches count up from here.
+pub const STATS_REQ_FIRST: u32 = 100
+
+/// The `id` of the element that carries the net.js hook. `Cmds.port` targets it by id, and the
+/// hook's `ctx.push` sends it back as the event's `id`.
+pub const NET_ID: str = "net"
+
+/// The localStorage key for the nickname.
+pub const NICK_KEY: str = "pixel-wall.nick"

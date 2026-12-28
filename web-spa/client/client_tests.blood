@@ -1,0 +1,193 @@
+/// The SPA, tested without a browser: the island host runs right here, events are fed in by
+/// hand, and we look at the state, the rendered HTML and the commands it queued.
+namespace client
+
+/// Opens and mounts the app like blood-dom.js would.
+priv fn boot(init_state: str) -> web.IslandHost<State, Msg> {
+    let h = web.IslandHost.new<State, Msg>(State.open(init_state))
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = h.mount_with(init, draw, mut buf)
+    h
+}
+
+/// A DOM event (`value` is the payload blood-dom.js would send: click mods, pointer data, text).
+priv fn send(mut h: web.IslandHost<State, Msg>, msg: Msg, value: str) {
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = h.dispatch_msg(msg, web.Event.text(web.EVENT_CLICK, value), on, draw, mut buf)
+}
+
+/// A host notification (popstate, fetch reply, hook message ...).
+priv fn deliver(mut h: web.IslandHost<State, Msg>, kind: u8, req_id: u32, payload: str) {
+    let buf: [u8; 64] = [0u8; 64]
+    h.cmds.clear()
+    let dirty = notify(mut h.state, web.HostEvent.decode(kind.to_u32(), req_id, payload), mut h.cmds)
+    let _ = h.settle(dirty, on, draw, mut buf)
+}
+
+/// What net.js's `ctx.push(event, data)` turns into.
+priv fn from_hook(mut h: web.IslandHost<State, Msg>, event: str, data: str) {
+    deliver(mut h, web.HOST_PORT, 0u32, "$NET_ID\n$event\n$data")
+}
+
+/// A connected app that already has the board.
+priv fn online() -> web.IslandHost<State, Msg> {
+    let h = boot("path=/")
+    from_hook(mut h, "status", "open")
+    from_hook(mut h, "ws", wall.snap_line(wall.Board.blank()))
+    h
+}
+
+/// The pointer payload for a press at (px, py) on a 400 x 240 board, left button held.
+priv fn press(px: u64, py: u64) -> str {
+    "$px,$py,0,0,400,240,1,1,0"
+}
+
+priv fn html(s: State) -> str {
+    let v = web.View.new<Msg>()
+    draw(s, mut v)
+    v.render_html(.Static)
+}
+
+test "routes: known paths, query strings, and everything else" {
+    assert route_of("/") == Route.Wall
+    assert route_of("/stats") == Route.Stats
+    assert route_of("/stats?x=1#top") == Route.Stats
+    assert route_of("/about") == Route.About
+    assert route_of("/nope") == Route.NotFound
+    assert route_of(route_path(.Stats)) == Route.Stats
+}
+
+test "a deep link opens its page and loads what it needs" {
+    let h = boot("path=/stats")
+    assert h.state.route == Route.Stats
+    assert h.state.stats == Load.Pending
+    let page = html(h.state)
+    assert page.contains("Loading…")
+    assert html(State.open("path=/missing")).contains("Nothing here")
+}
+
+test "the net hook is drawn on every route" {
+    for path in ["/", "/stats", "/about", "/missing"] {
+        let page = html(State.open("path=$path"))
+        assert page.contains("data-bw-hook=\"net\"")
+        assert page.contains("data-bw-hook-src=\"/net.js\"")
+    }
+}
+
+test "links route in the page; modified clicks and popstate behave" {
+    let h = boot("path=/")
+    send(mut h, .Go(.About), "0,0")
+    assert h.state.route == Route.About
+    assert h.ops.count_opcode(web.OP_PREVENT_DEFAULT) == 1u32
+    // Ctrl+click (mods bit 2) is left to the browser: a new tab, our page stays.
+    send(mut h, .Go(.Stats), "2,0")
+    assert h.state.route == Route.About
+    assert h.ops.count == 0u32
+    // The back button.
+    deliver(mut h, web.HOST_POPSTATE, REQ_POPSTATE, "/")
+    assert h.state.route == Route.Wall
+}
+
+test "painting waits for the board, then paints and sends" {
+    let h = boot("path=/")
+    send(mut h, .Down, press(15, 15))
+    assert h.state.board.painted() == 0
+    from_hook(mut h, "status", "open")
+    from_hook(mut h, "ws", wall.snap_line(wall.Board.blank()))
+    assert h.state.synced
+    send(mut h, .Down, press(15, 15))
+    // 400 px / 40 cells = 10 px each: (15, 15) is cell (1, 1); the brush starts as ink (1).
+    assert h.state.board.at(1, 1) == 1u8
+    assert h.state.drawing
+    // The paint went out as a port command (plus the pointer capture).
+    assert h.ops.count_opcode(web.OP_CMD) == 2u32
+    // Dragging over the same cell sends nothing more.
+    send(mut h, .Move, press(18, 12))
+    assert h.ops.count == 0u32
+    send(mut h, .Move, press(25, 15))
+    assert h.state.board.at(2, 1) == 1u8
+    send(mut h, .Up, "")
+    send(mut h, .Move, press(35, 15))
+    assert h.state.board.at(3, 1) == 0u8
+}
+
+test "a moved pointer with no button held stops the stroke" {
+    let h = online()
+    send(mut h, .Down, press(5, 5))
+    send(mut h, .Move, "15,5,0,0,400,240,1,0,0")
+    assert !h.state.drawing
+    assert h.state.board.at(1, 0) == 0u8
+}
+
+test "other people's paints and the feed" {
+    let h = online()
+    from_hook(mut h, "ws", "px 3 4 6 bob")
+    assert h.state.board.at(3, 4) == 6u8
+    for i in 0..12 { from_hook(mut h, "feed", "px $i 0 2 cy") }
+    assert h.state.feed.len() == FEED_MAX
+    assert h.state.feed[0].paint.x == 11
+    from_hook(mut h, "online", "4")
+    assert h.state.online == 4
+    assert html(h.state).contains("4 painters online")
+    // Garbage is ignored.
+    from_hook(mut h, "ws", "px 99 99 9 <b>")
+    from_hook(mut h, "feed", "hello")
+    assert h.state.feed.len() == FEED_MAX
+}
+
+test "a dropped connection waits for a fresh snapshot" {
+    let h = online()
+    from_hook(mut h, "status", "closed")
+    assert !h.state.synced
+    assert h.state.conn == Conn.Closed
+    send(mut h, .Down, press(15, 15))
+    assert h.state.board.painted() == 0
+    assert html(h.state).contains("offline, retrying")
+}
+
+test "stats: decoded from JSON; stale and broken replies handled" {
+    let h = boot("path=/")
+    send(mut h, .Go(.Stats), "0,0")
+    let req = h.state.stats_req
+    let w = wall.Wall.new()
+    let _ = w.apply(wall.Paint { x: 0, y: 0, color: 3u8, nick: "ada" })
+    let body = std.json.encode(w.stats())
+    // A reply to an older request is ignored.
+    deliver(mut h, web.HOST_FETCH_OK, req - 1u32, "200\n$body")
+    assert h.state.stats == Load.Pending
+    deliver(mut h, web.HOST_FETCH_OK, req, "200\n$body")
+    assert h.state.stats == Load.Ready(w.stats())
+    let page = html(h.state)
+    assert page.contains("1 / 960")
+    assert page.contains("ada")
+    send(mut h, .Refresh, "")
+    deliver(mut h, web.HOST_FETCH_OK, h.state.stats_req, "500\noops")
+    assert html(h.state).contains("The server answered 500.")
+    send(mut h, .Refresh, "")
+    deliver(mut h, web.HOST_FETCH_OK, h.state.stats_req, "200\n{not json")
+    assert html(h.state).contains("cannot read")
+}
+
+test "nickname: saved one loads, bad input keeps the old one" {
+    let h = boot("path=/")
+    assert h.state.nick == GUEST
+    deliver(mut h, web.HOST_STORAGE, REQ_NICK, "ada")
+    assert h.state.nick == "ada"
+    send(mut h, .NickInput, "ada lovelace")
+    assert h.state.nick == "ada"
+    assert html(h.state).contains("Still painting as ada")
+    send(mut h, .NickInput, "grace")
+    assert h.state.nick == "grace"
+    // An empty saved value (first visit) changes nothing.
+    deliver(mut h, web.HOST_STORAGE, REQ_NICK, "")
+    assert h.state.nick == "grace"
+}
+
+test "pointer to cell, and percentages" {
+    let p = web.PointerEvent.parse(press(399, 239))
+    assert cell_at(p) == .Some((39u64, 23u64))
+    assert cell_at(web.PointerEvent.parse(press(400, 10))).is_none()
+    assert cell_at(web.PointerEvent.parse("-1,5,0,0,400,240,1,1,0")).is_none()
+    assert percent(1, 8) == "12.5%"
+    assert percent(0, 0) == "0%"
+}

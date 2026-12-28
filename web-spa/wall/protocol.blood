@@ -1,0 +1,89 @@
+/// The wire protocol: one line of text per message, words split by single spaces.
+///
+/// Browser -> server (WebSocket):
+///     paint <x> <y> <color> <nick>
+/// Server -> browser (WebSocket):
+///     snap <cells>                   the whole board, sent once right after connecting
+///     px <x> <y> <color> <nick>      one cell changed (sent to everyone, the painter too)
+/// Server -> browser (Server-Sent Events, `/events`):
+///     event "online", data "<count>"            people with an open WebSocket
+///     event "feed",   data "px <x> <y> <color> <nick>"   the same line, for the activity list
+///
+/// Text keeps it easy to watch in the browser's network panel. Nicknames can't hold a space
+/// (see `valid_nick`), so "the rest of the line" is never ambiguous.
+namespace wall
+
+/// One painted cell, as both sides pass it around.
+@derive(Eq, Show)
+pub struct Paint {
+    pub x: u64
+    pub y: u64
+    pub color: u8
+    pub nick: str
+}
+
+/// What the server can send down the WebSocket.
+@derive(Eq, Show)
+pub enum ServerMsg {
+    Snap(Board)
+    Px(Paint)
+}
+
+/// A nickname: 1 to 16 letters, digits, `-` or `_`.
+pub fn valid_nick(nick: str) -> bool {
+    if nick.is_empty() || nick.len() > 16 { return false }
+    for i in 0..nick.len() {
+        let b = nick.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `paint x y c nick`, what the browser sends.
+pub fn paint_line(p: Paint) -> str {
+    "paint ${p.x} ${p.y} ${p.color} ${p.nick}"
+}
+
+/// `px x y c nick`, what the server broadcasts.
+pub fn px_line(p: Paint) -> str {
+    "px ${p.x} ${p.y} ${p.color} ${p.nick}"
+}
+
+/// `snap <cells>`.
+pub fn snap_line(b: Board) -> str {
+    "snap ${b.encode()}"
+}
+
+/// Reads the four fields after the verb. Every field is checked: the cell must be on the board,
+/// the colour in the palette and the nick valid. Used by the server on untrusted input.
+priv fn parse_fields(parts: Vec<str>) -> Option<Paint> {
+    if parts.len() != 5 { return .None }
+    let x = std.num.parse_u64(parts[1]) ?? std.u64.MAX
+    let y = std.num.parse_u64(parts[2]) ?? std.u64.MAX
+    let c = std.num.parse_u64(parts[3]) ?? std.u64.MAX
+    if cell_index(x, y).is_none() || c >= COLORS || !valid_nick(parts[4]) { return .None }
+    .Some(Paint { x, y, color: c.to_u8(), nick: parts[4].clone() })
+}
+
+/// Parses `paint x y c nick` from a browser. `None` for anything else.
+pub fn parse_paint(line: str) -> Option<Paint> {
+    let parts = line.split(" ")
+    if parts.is_empty() || parts[0] != "paint" { return .None }
+    parse_fields(parts)
+}
+
+/// Parses a server line (`snap ...` or `px ...`). `None` for anything this build doesn't know.
+pub fn parse_server(line: str) -> Option<ServerMsg> {
+    let parts = line.split(" ")
+    if parts.is_empty() { return .None }
+    if parts[0] == "snap" && parts.len() == 2 {
+        let .Some(b) = Board.decode(parts[1]) else { return .None }
+        return .Some(.Snap(b))
+    }
+    if parts[0] == "px" {
+        let .Some(p) = parse_fields(parts) else { return .None }
+        return .Some(.Px(p))
+    }
+    .None
+}

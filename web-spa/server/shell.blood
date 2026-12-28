@@ -1,0 +1,53 @@
+/// The SPA shell: the one HTML page the server sends for every app URL.
+///
+/// It holds a single island, `app`, whose code is /app.wasm. `trigger: .Load` starts it as soon
+/// as the page loads; `resume: false` means "mount fresh" (there is no server-rendered markup
+/// to adopt, unlike the islands in ../web-ssr). The island's `state` carries the requested
+/// path, so a deep link to /stats opens the stats page.
+///
+/// While the wasm downloads, the visitor sees the placeholder drawn here.
+namespace server
+
+pub fn shell(path: str) -> str {
+    let head = web.Head.new("Pixel wall")
+    head.meta("description", "A shared pixel wall: a Blood single-page app over WebSocket and SSE.")
+    head.stylesheet("/style.css")
+    let v = web.View.new<web.NoMsg>()
+    v.island<web.NoMsg, web.NoMsg>(
+        web.IslandSpec {
+            name: "app",
+            src: "/app.wasm",
+            trigger: .Load,
+            state: "path=${url_encode(path)}",
+            class_name: "app-host",
+            resume: false,
+        },
+        { v =>
+            v.div { v =>
+                v.class("boot")
+                v.p { v => v.text("Loading the wall…") }
+                v.raw_html(web.SafeHtml.raw_trusted("<noscript>This page is an app: it needs JavaScript and WebAssembly. The server-rendered example is in ../web-ssr.</noscript>"))
+            }
+        },
+    )
+    web.Document.from_view(move head, v).render()
+}
+
+/// Percent-encodes everything but unreserved characters and `/`, so the path survives the trip
+/// through the island's `key=value` state string (`&`, `=`, `%`, spaces ...).
+pub fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' || b == '/'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

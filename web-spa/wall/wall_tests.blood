@@ -1,0 +1,84 @@
+/// Tests for the shared core: the board, the protocol both sides speak, and the stats JSON.
+namespace wall
+
+test "a blank board encodes to zeros and decodes back" {
+    let b = Board.blank()
+    let s = b.encode()
+    assert s.len() == WIDTH * HEIGHT
+    assert b.painted() == 0
+    assert Board.decode(s) == .Some(b)
+}
+
+test "set paints inside the board and refuses the rest" {
+    let b = Board.blank()
+    assert b.set(3, 2, 5u8)
+    assert b.at(3, 2) == 5u8
+    // Same colour again: nothing changes, so nothing to send.
+    assert !b.set(3, 2, 5u8)
+    // Off the board, or a colour outside the palette.
+    assert !b.set(WIDTH, 0, 1u8)
+    assert !b.set(0, HEIGHT, 1u8)
+    assert !b.set(0, 0, 8u8)
+    assert b.painted() == 1
+    assert b.color_counts()[5] == 1
+}
+
+test "decode rejects a wrong length or an unknown colour" {
+    assert Board.decode("012").is_none()
+    let bad = Board.blank().encode().replace("0000", "0090")
+    assert Board.decode(bad).is_none()
+}
+
+test "lines round-trip through the parsers" {
+    let p = Paint { x: 7, y: 3, color: 2u8, nick: "ada" }
+    assert paint_line(p) == "paint 7 3 2 ada"
+    assert parse_paint(paint_line(p)) == .Some(p.clone())
+    assert parse_server(px_line(p)) == .Some(ServerMsg.Px(p))
+    let b = Board.blank()
+    let _ = b.set(0, 0, 1u8)
+    assert parse_server(snap_line(b)) == .Some(ServerMsg.Snap(b))
+}
+
+test "untrusted paint lines are checked field by field" {
+    assert parse_paint("paint 1 1 1 ada").is_some()
+    assert parse_paint("paint 40 1 1 ada").is_none()
+    assert parse_paint("paint 1 24 1 ada").is_none()
+    assert parse_paint("paint 1 1 9 ada").is_none()
+    assert parse_paint("paint -1 1 1 ada").is_none()
+    assert parse_paint("paint 1 1 1 two words").is_none()
+    assert parse_paint("paint 1 1 1 <script>").is_none()
+    assert parse_paint("px 1 1 1 ada").is_none()
+    assert parse_paint("").is_none()
+    assert parse_server("hello").is_none()
+}
+
+test "nicknames" {
+    assert valid_nick("ada_l-1")
+    assert !valid_nick("")
+    assert !valid_nick("a very long nickname")
+    assert !valid_nick("björk")
+}
+
+test "the wall counts real changes only and ranks painters" {
+    let w = Wall.new()
+    assert w.apply(Paint { x: 0, y: 0, color: 1u8, nick: "ada" })
+    assert !w.apply(Paint { x: 0, y: 0, color: 1u8, nick: "ada" })
+    assert w.apply(Paint { x: 1, y: 0, color: 2u8, nick: "bob" })
+    assert w.apply(Paint { x: 2, y: 0, color: 2u8, nick: "bob" })
+    let s = w.stats()
+    assert s.paints == 3
+    assert s.painted == 3
+    assert s.colors[2] == 2
+    assert s.top.len() == 2
+    assert s.top[0] == Painter { nick: "bob", count: 2 }
+}
+
+test "stats survive a JSON round trip" {
+    let w = Wall.new()
+    let _ = w.apply(Paint { x: 4, y: 4, color: 6u8, nick: "cy" })
+    w.online = 3
+    let text = std.json.encode(w.stats())
+    assert text.contains("\"online\":3")
+    let back: Stats = std.json.decode(text) catch { std.json.Bad { .. } => Stats { cells: 0, painted: 0, paints: 0, online: 0, colors: [], top: [] } }
+    assert back == w.stats()
+}

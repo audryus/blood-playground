@@ -1,0 +1,33 @@
+/// Server pieces that don't need a socket: the shell page and the Canvas service.
+namespace server
+
+test "the shell is one island that mounts /app.wasm with the asked-for path" {
+    let page = shell("/stats")
+    assert page.contains("data-bw-island=\"app\"")
+    assert page.contains("/app.wasm")
+    assert page.contains("path=/stats")
+    assert page.contains("/blood-dom.js")
+    assert page.contains("/style.css")
+    assert page.contains("Loading the wall")
+}
+
+test "paths are encoded before they go into the island state" {
+    assert url_encode("/stats") == "/stats"
+    assert url_encode("/a b&c=d") == "/a%20b%26c%3Dd"
+    assert shell("/x\"><script>").contains("path=/x%22%3E%3Cscript%3E")
+}
+
+test "canvas: valid paints are applied once and broadcast" {
+    provide { Canvas.Memory } {
+        assert Canvas.paint("paint 1 2 3 ada") == .Some("px 1 2 3 ada")
+        // Same colour again: nothing to send.
+        assert Canvas.paint("paint 1 2 3 ada").is_none()
+        assert Canvas.paint("paint 1 2 99 ada").is_none()
+        assert Canvas.snapshot().starts_with("snap ")
+        assert Canvas.adjust_online(2) == 2
+        assert Canvas.adjust_online(-5) == 0
+        let json = Canvas.stats_json()
+        assert json.contains("\"paints\":1")
+        assert json.contains("\"nick\":\"ada\"")
+    }
+}

@@ -1,0 +1,112 @@
+/// Every URL the server answers, as one `http.Exchange` layer.
+///
+/// | Method | Path              | What                                                         |
+/// |--------|-------------------|--------------------------------------------------------------|
+/// | GET    | `/`, `/stats`, `/about` | the SPA shell (the same HTML for each)                 |
+/// | GET    | anything else     | the shell too, with status 404 (the app shows "not found")   |
+/// | GET    | `/ws`             | WebSocket: paints in, `snap` / `px` out                      |
+/// | GET    | `/events`         | Server-Sent Events: `online` and `feed`                      |
+/// | GET    | `/api/stats`      | JSON (`wall.Stats`)                                          |
+/// | GET    | `/style.css` & co.| files from `static/`                                         |
+namespace server
+
+/// App pages take ids from here on, in the order of `APP_PATHS`.
+priv const R_SHELL: u32 = 0u32
+priv const R_WS: u32 = 10u32
+priv const R_EVENTS: u32 = 11u32
+priv const R_STATS: u32 = 12u32
+/// Static files take ids from here on, in the order of `STATIC_FILES`.
+priv const R_STATIC: u32 = 100u32
+
+/// The app's own pages. The server only needs the list to choose between 200 and 404; what each
+/// page shows is decided in the browser (client/model.blood, `route_of`).
+pub const APP_PATHS: [str; 3] = ["/", "/stats", "/about"]
+
+/// The files served from `static/`. A fixed list, so no request can wander outside the folder.
+pub const STATIC_FILES: [str; 4] = ["style.css", "net.js", "blood-dom.js", "app.wasm"]
+
+/// Relative to the working directory (`make run` starts in web-spa/).
+pub const STATIC_DIR: str = "static"
+
+pub layer Routes: http.Exchange needs { Canvas, Inbox, http.SseHub, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Each route needs its own id, so the app pages take R_SHELL, R_SHELL + 1, ...
+        for i in 0..APP_PATHS.len() { b.add(.Get, APP_PATHS[i], R_SHELL + i.to_u32())? }
+        // `.Upgrade` routes may answer 101 and then give the socket away (`on_upgrade`).
+        b.add(.Get, "/ws", R_WS, http.RoutePolicy { route_kind: .Upgrade })?
+        // `add_stream` marks a long-lived streamed answer (SSE).
+        b.add_stream(.Get, "/events", R_EVENTS)?
+        b.add(.Get, "/api/stats", R_STATS)?
+        for i in 0..STATIC_FILES.len() {
+            b.add(.Get, "/${STATIC_FILES[i]}", R_STATIC + i.to_u32())?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let r = meta.route_id
+        if r >= R_SHELL && (r - R_SHELL).to_u64() < APP_PATHS.len() { return .Reply(html(200, shell(std.text.from_utf8_lossy(req.path())))) }
+        if r == R_WS { return websocket_handshake(req) }
+        if r == R_EVENTS { return event_stream(meta) }
+        if r == R_STATS {
+            let body = Canvas.stats_json()
+            return .Reply(http.Response.text(200, move body).with_content_type("application/json").with_header("Cache-Control", "no-store"))
+        }
+        // Unmatched requests also arrive here, with `route_id` set to "no route", so check the
+        // range on both ends before indexing `STATIC_FILES`.
+        if r >= R_STATIC && (r - R_STATIC).to_u64() < STATIC_FILES.len() {
+            return .Reply(static_file((r - R_STATIC).to_u64()))
+        }
+        // An address the app doesn't have: still the app (it renders its "not found" page),
+        // but with a truthful status for crawlers and link checkers.
+        .Reply(html(404, shell(std.text.from_utf8_lossy(req.path()))))
+    }
+
+    /// After a `101`, `pkg/http` gives up the socket: we pass it to the WebSocket task.
+    /// Returning `None` means "kept it"; returning the connection would hand it back to be closed.
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, buffered) = detached.into_fd()
+        Inbox.put(WsJoin { fd: move fd, buffered: move buffered })
+        .None
+    }
+}
+
+/// An HTML response.
+priv fn html(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("text/html; charset=utf-8")
+}
+
+/// The WebSocket opening handshake (RFC 6455): echo a hash of the browser's key back.
+priv fn websocket_handshake(req: http.Request) -> http.Outcome {
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() { return .Reply(http.Response.text(400, "expected a WebSocket handshake\n")) }
+    let head = try {
+        http.ResponseHead.new(101)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+    } catch {
+        // Can't happen with these constant names and a base64 value, but say what went wrong.
+        e => return .Reply(http.Response.text(500, "could not build the handshake: ${std.text.show(e)}\n")),
+    }
+    .Upgrade { head }
+}
+
+/// Opens an SSE stream: subscribe it to the topic, greet it with the current online count, and
+/// tell `pkg/http` to keep the connection open (a heartbeat comment every 15 s keeps proxies
+/// from closing it). The hub forgets the stream by itself when the connection closes.
+priv fn event_stream(meta: http.RequestMeta) -> http.Outcome needs { Canvas, http.SseHub } {
+    let _ = http.SseHub.subscribe(meta.conn_id, SSE_TOPIC)
+    let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "online", data: "${Canvas.online()}" })
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+}
+
+/// One of `STATIC_FILES`, read from disk on each request. `no-cache` makes the browser check
+/// back each time, so a rebuilt app.wasm is picked up on reload.
+priv fn static_file(i: u64) -> http.Response needs { std.sys.Fs } {
+    let name = STATIC_FILES[i]
+    let bytes = std.sys.Fs.read(std.path.join(STATIC_DIR, name)) catch {
+        std.sys.IoError { .. } => return http.Response.text(404, "missing static/$name (did you run `make build`?)\n"),
+    }
+    http.Response.bytes(200, move bytes).with_content_type(web.mime_type(name)).with_header("Cache-Control", "no-cache")
+}

@@ -1,0 +1,63 @@
+/// The server's shared state, as a service.
+///
+/// Two parts of the server touch the wall: HTTP handlers (`GET /api/stats`) on the reactor, and
+/// the WebSocket task (ws.blood), which runs on its own. A `shareable service` may be used from
+/// both; the layer below keeps one `wall.Wall` behind a mutex.
+namespace server
+
+pub shareable service Canvas {
+    /// `snap <cells>`, sent to each new WebSocket.
+    fn snapshot() -> str
+    /// Applies a `paint ...` line from a browser. Returns the `px ...` line to broadcast, or
+    /// `None` when the line is invalid or changes nothing.
+    fn paint(line: str) -> Option<str>
+    /// `GET /api/stats`, as JSON.
+    fn stats_json() -> str
+    /// Adds `delta` sockets to the online count (negative when they leave); returns the new count.
+    fn adjust_online(delta: i64) -> u64
+    fn online() -> u64
+}
+
+priv fn fresh_wall() -> std.sync.Mutex<wall.Wall> {
+    std.sync.Mutex.new(wall.Wall.new())
+}
+
+pub layer Canvas.Memory: Canvas {
+    let st: std.sync.Mutex<wall.Wall> = fresh_wall()
+
+    fn snapshot() -> str {
+        st.with { w => wall.snap_line(w.board) }
+    }
+
+    fn paint(line: str) -> Option<str> {
+        // Parse outside the lock: it is the slow part, and it needs no state.
+        let .Some(p) = wall.parse_paint(line) else { return .None }
+        st.with { mut w =>
+            if w.apply(p) { .Some(wall.px_line(p)) } else { .None }
+        }
+    }
+
+    fn stats_json() -> str {
+        st.with { w => std.json.encode(w.stats()) }
+    }
+
+    fn adjust_online(delta: i64) -> u64 {
+        st.with { mut w =>
+            let next = w.online.to_i64() + delta
+            w.online = if next < 0 { 0 } else { next.to_u64() }
+            w.online
+        }
+    }
+
+    fn online() -> u64 {
+        st.with { w => w.online }
+    }
+}
+
+/// Tells every SSE listener how many sockets are open.
+pub fn publish_online(n: u64) needs { http.SseHub } {
+    let _ = http.SseHub.publish(SSE_TOPIC, http.SseFrame { event: "online", data: "$n" })
+}
+
+/// Every `/events` stream subscribes to this one topic.
+pub const SSE_TOPIC: str = "wall"
