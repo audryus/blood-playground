@@ -1,0 +1,93 @@
+namespace hello.streams
+
+// Java's Optional<T> and Stream, the Blood way.
+// Option<T> is a plain enum: .Some(value) or .None.
+// Vec has eager filter/map/fold: each call builds a new Vec right away.
+// There is no lazy Stream.
+
+struct Person { name: str, age: u64 }
+
+// ── Option: "maybe a value", like Optional<T> ─────────────────────────
+fn find_age(people: [Person], name: str) -> Option<u64> {
+    for p in people {
+        if p.name == name { return .Some(p.age) }
+    }
+    .None
+}
+
+test "Option, like Java's Optional" {
+    let people: Vec<Person> = [Person { name: "ana", age: 31 }, Person { name: "bo", age: 17 }]
+    let ana = find_age(people, "ana")
+    let zed = find_age(people, "zed")
+
+    // isPresent() / isEmpty()
+    assert ana.is_some()
+    assert zed.is_none()
+
+    // map(...).orElse(...): the map closure takes the value with `move`
+    assert ana.map { move a => a + 1 }.unwrap_or(0) == 32
+    assert zed.map { move a => a + 1 }.unwrap_or(0) == 0
+
+    // filter(...)
+    assert ana.filter { a => a >= 18 }.is_some()
+    assert find_age(people, "bo").filter { a => a >= 18 }.is_none()
+
+    // flatMap(...) is and_then: the closure returns another Option
+    let label = ana.and_then { move a => if a > 30 { .Some("over 30") } else { .None } }
+
+    // `??` is orElse. It binds looser than ==, so use parentheses.
+    assert (label ?? "-") == "over 30"
+    assert (zed ?? 99) == 99
+
+    // ifPresent(...): pattern match instead of a callback
+    if ana is .Some(a) { assert a == 31 }
+
+    // "get it or leave": let-else
+    let .Some(a) = ana else { return }
+    assert a == 31
+
+    // or match every case
+    let text = match zed {
+        .Some(n) => "age $n",
+        .None => "unknown",
+    }
+    assert text == "unknown"
+}
+
+// ── Vec: filter / map / reduce, like a Stream (but eager) ─────────────
+test "Vec, like Java's streams (eager)" {
+    let people: Vec<Person> = [Person { name: "ana", age: 31 }, Person { name: "bo", age: 17 }, Person { name: "cy", age: 45 }]
+
+    // filter + map. Each returns a NEW Vec; `people` is not changed.
+    let adults = people.filter { p => p.age >= 18 }
+    let names = adults.map { p => p.name.clone() }
+    assert names == ["ana", "cy"]
+
+    // chained
+    let ages = people.filter { p => p.age >= 18 }.map { p => p.age }
+    assert ages == [31, 45]
+
+    // reduce(0, ...) is fold
+    let total = people.fold(0) { sum, p => sum + p.age }
+    assert total == 93
+
+    // anyMatch / allMatch / count
+    assert people.any { p => p.age < 18 }
+    assert !people.all { p => p.age < 18 }
+    assert people.count { p => p.age >= 18 } == 2
+
+    // findFirst gives an Option
+    assert (people.find { p => p.name == "cy" }.map { move p => p.age } ?? 0) == 45
+
+    // Collectors.joining(", ")
+    assert std.text.join(names, ", ") == "ana, cy"
+
+    // forEach: the closure can push into a local
+    let seen: Vec<str> = []
+    people.for_each { p => seen.push(p.name.clone()) }
+    assert seen.len() == 3
+
+    // all of the above left the original alone
+    assert people.len() == 3
+    assert people[0].name == "ana"
+}

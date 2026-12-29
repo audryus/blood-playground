@@ -4,6 +4,31 @@ pub fn greet() -> str {
     "hello from hello\n"
 }
 
+trait Lero {
+    fn foo(x: Self) -> str
+}
+
+struct Foo {}
+
+impl Lero for Foo {
+    fn foo(x: Foo) -> str {
+        return "foo\n"
+    }
+}
+
+struct Bar {}
+
+impl Lero for Bar {
+    fn foo(x: Bar) -> str {
+        return "bar\n"
+    }
+}
+
+fn print<T: Lero>(s: T) needs { std.sys.Stdio } fails { std.sys.IoError }{
+    let value = s.foo()
+    std.sys.Stdio.write_out(value)?
+}
+
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(greet())?
 
@@ -17,6 +42,27 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { hello.shapes.Formal } {
         std.sys.Stdio.write_out("${hello.shapes.welcome("Blood")}\n")?
     }
+
+    let foo = Foo{}
+    let bar = Bar{}
+    
+    print(foo)?
+    print(bar)?
+
+    match (crazy(){
+        Foo{}
+    }) {
+        .Some(_) => {
+            std.sys.Stdio.write_out("jesus\n")?
+        }
+        .None => {
+            std.sys.Stdio.write_out("this is regarded\n")?
+        }
+    }
+}
+
+fn crazy<T: Lero>(f: () -> T) -> Option<T> {
+    .Some(f())
 }
 
 test "greets" {

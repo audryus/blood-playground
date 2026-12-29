@@ -1,0 +1,108 @@
+namespace hello.collections
+
+// The std data structures, one small test each.
+//
+// list / stack   -> Vec        (push / pop at the end)
+// queue / deque  -> VecDeque   (push_back / pop_front, both ends)
+// hash map / set -> Map, Set   (Map keeps insertion order until remove)
+// sorted         -> BTreeMap, BTreeSet
+// priority queue -> BinaryHeap (pop gives the biggest first)
+// fixed array    -> [T; N]
+//
+// No LinkedList, Stack or Queue types: the ones above cover them.
+//
+// How to tell "changes in place" from "returns a new one":
+// look at the signature (`blood show --sig std.Vec.sort`).
+//   `mut v`  -> changes v in place   (sort, sort_by_key, reverse, push, pop, clear)
+//   `v`      -> v is only read, the result is new (filter, map, fold, find, ...)
+
+// ── Vec: in place vs new ──────────────────────────────────────────────
+test "sort changes the Vec, filter returns a new one" {
+    let v: Vec<u64> = [3, 1, 2]
+
+    let big = v.filter { x => x >= 2 }
+    assert big == [3, 2]
+    assert v == [3, 1, 2]
+
+    // want a sorted copy and keep the original? clone first
+    let sorted = v.clone()
+    sorted.sort()
+    assert sorted == [1, 2, 3]
+    assert v == [3, 1, 2]
+
+    // sort on v itself changes v
+    v.sort()
+    assert v == [1, 2, 3]
+}
+
+// ── Vec as a stack ────────────────────────────────────────────────────
+test "Vec as a stack" {
+    let stack: Vec<str> = []
+    stack.push("a")
+    stack.push("b")
+    let top = stack.pop()?
+    assert top == "b"
+    assert stack.len() == 1
+}
+
+// ── VecDeque as a queue ───────────────────────────────────────────────
+test "VecDeque as a queue" {
+    let q: std.VecDeque<u64> = std.VecDeque.new()
+    q.push_back(1)
+    q.push_back(2)
+    q.push_front(0)
+    assert q.len() == 3
+    assert (q.pop_front() ?? 99) == 0
+    assert (q.pop_front() ?? 99) == 1
+    assert (q.pop_back() ?? 99) == 2
+    assert q.is_empty()
+}
+
+// ── Map and Set ───────────────────────────────────────────────────────
+test "Map and Set" {
+    let ages: Map<str, u64> = Map.new()
+    ages.insert("ana", 31)
+    ages.insert("bo", 17)
+    ages.insert("ana", 32)
+    assert ages.len() == 2
+    assert (ages.lookup("ana") ?? 0) == 32
+    assert ages.lookup("zed").is_none()
+
+    let tags: Set<str> = Set.new()
+    assert tags.insert("x")
+    assert !tags.insert("x")
+    assert tags.contains("x")
+    assert tags.len() == 1
+}
+
+// ── BTreeMap / BTreeSet: always sorted by key ─────────────────────────
+test "BTreeMap and BTreeSet keep keys sorted" {
+    let m: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    m.insert(30, "c")
+    m.insert(10, "a")
+    m.insert(20, "b")
+    assert m.keys_cloned() == [10, 20, 30]
+
+    let s: std.BTreeSet<str> = std.BTreeSet.new()
+    s.insert("pear")
+    s.insert("apple")
+    assert (s.first_cloned() ?? "") == "apple"
+}
+
+// ── BinaryHeap: a priority queue ──────────────────────────────────────
+test "BinaryHeap pops the biggest first" {
+    let h: std.BinaryHeap<u64> = std.BinaryHeap.new()
+    h.push(5)
+    h.push(9)
+    h.push(1)
+    assert (h.pop() ?? 0) == 9
+    assert (h.pop() ?? 0) == 5
+}
+
+// ── fixed-size array ──────────────────────────────────────────────────
+const DAYS: [str; 3] = ["mon", "tue", "wed"]
+
+test "fixed array" {
+    assert DAYS.len() == 3
+    assert DAYS[1] == "tue"
+}
