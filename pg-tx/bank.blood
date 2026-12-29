@@ -15,7 +15,7 @@ pub struct Account {
     pub balance: i64,
 }
 
-/// A transfer someone asked for (the JSON body of `POST /transfer`).
+/// A transfer someone asked for (the JSON body of `POST /transfers`).
 @derive(std.Json)
 pub struct Transfer {
     pub from: str,

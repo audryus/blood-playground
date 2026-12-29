@@ -2,7 +2,7 @@
 ///
 /// `main` is where everything is wired, inside out:
 /// - `std.sys.Host` and `PoolTasks`: real sockets and clock, and threads for the workers;
-/// - `Db.Postgres`: the connection pool, the one shared thing;
+/// - `Db.Postgres`: the connection pool, the one shared thing, warmed up before serving;
 /// - `Workers` + a `WorkerPool`: the threads that run the routes;
 /// - `Routes`: the route table, on the reactor thread.
 namespace pgtx
@@ -48,6 +48,7 @@ priv fn serve(config: pg.Config, conns: std.sync.Mutex<pool.Pool<pg.Conn>>, port
             Busy {} => fail Startup { why: "pool full at startup" },
             e => fail Startup { why: "cannot reach the database: $e" },
         }
+        warm_up(POOL_SIZE) catch { e => fail Startup { why: "warm-up: $e" } }
         provide { http.SseHub.None, Workers } {
             let workers = http.WorkerPool.new(http.WorkerConfig {
                 offload: http.OffloadOptions { max_in_flight: 64 },
@@ -69,7 +70,7 @@ priv fn serve(config: pg.Config, conns: std.sync.Mutex<pool.Pool<pg.Conn>>, port
 /// The HTTP server itself, until it stops.
 priv fn serve_http(workers: http.WorkerPool, port: u16) needs { Db, http.SseHub, std.sys.Host } fails { Startup } {
     provide { Routes, http.WorkerLane.FromPool(workers), http.Ticker.None, http.PipeLane.None } {
-        std.sys.Stdio.eprintln("pg-tx on http://127.0.0.1:$port ($POOL_SIZE connections, $WORKERS workers)")
+        std.sys.Stdio.eprintln("pg-tx on http://127.0.0.1:$port ($POOL_SIZE connections open, $WORKERS workers)")
         http.serve_exchange(port) catch {
             std.sys.IoError { path, kind } => fail Startup { why: "serve: $kind $path" },
             e => fail Startup { why: "routes: $e" },

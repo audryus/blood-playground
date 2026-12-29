@@ -24,7 +24,7 @@ database. Then:
 ```sh
 curl -X POST localhost:8090/reset                     # alice 10000, bob 5000, carol 0 (cents)
 curl localhost:8090/accounts
-curl -X POST localhost:8090/transfer -d '{"from":"alice","to":"bob","amount":2500}'
+curl -X POST localhost:8090/transfers -d '{"from":"alice","to":"bob","amount":2500}'
 curl localhost:8090/transfers
 ```
 
@@ -32,7 +32,7 @@ curl localhost:8090/transfers
 |--------|--------------|---------------------------------------------------------|
 | GET    | `/accounts`  | every account and its balance                           |
 | GET    | `/transfers` | the transfers that went through, newest first           |
-| POST   | `/transfer`  | `{"from","to","amount"}`; the new log entry             |
+| POST   | `/transfers` | `{"from","to","amount"}`; `201` and the new log entry   |
 | POST   | `/reset`     | `204`, back to the three starting accounts              |
 
 ### See a rollback
@@ -41,7 +41,7 @@ A transfer runs three statements: write the log row, take the money from `from`,
 `to`. Send money to an account that does not exist:
 
 ```sh
-curl -X POST localhost:8090/transfer -d '{"from":"alice","to":"zed","amount":1000}'
+curl -X POST localhost:8090/transfers -d '{"from":"alice","to":"zed","amount":1000}'
 # 404 {"code":"no_account","message":"no account is called 'zed': nothing was moved"}
 ```
 
@@ -133,6 +133,12 @@ the lock and the connecting:
 - `release`: a healthy connection goes back to the pool. A closed one, or one still inside a
   transaction, is closed instead. (`pg` marks a connection closed when a rollback fails.)
 
+**Warm-up.** The pool only connects on demand, like `pgxpool` with `MinConns` 0. So `main`
+calls `warm_up(POOL_SIZE)` before serving, and the first requests don't pay for TCP and
+SCRAM. `warm_up` *holds* all the leases at once (in a linear `Vec`), otherwise `acquire` would
+hand back the same idle connection every time, then gives them all back. Counted in
+`pg_stat_activity`: 4 sessions open as soon as the server starts, 0 after it stops.
+
 `Db` is a `shareable service` because several worker threads call it at once. That is also
 why its layer lists `std.sys.Net, Dns, Poll, Clock, Random, TlsRoots` one by one instead of
 `std.sys.Host`: `Host` includes things a worker thread cannot use (signals).
@@ -167,10 +173,30 @@ Each route is declared `.Worker {}`: `pkg/http` runs it on a worker thread, beca
 blocks until Postgres answers, and the reactor thread must keep serving other connections.
 So the four workers run four requests at once, each on its own connection.
 
+`.Worker {}` is a `BodyPlan`: what to do with the request body, and where the handler runs.
+`.Buffer`, `.Discard`, `.Spool` and `.Pipe` all run on the reactor; `.Worker` reads the body
+into memory and runs the handler on a worker thread. `{}` takes the default body size limit;
+`.Worker { max_bytes: .Some(4096) }` would set one.
+
+A route is a method and a path, each pair with its own id. `GET /transfers` and
+`POST /transfers` are two routes, so `run_route` is one `match` on the id:
+
+```blood
+match route {
+    R_LIST_TRANSFERS => ...,      // GET /transfers
+    R_CREATE_TRANSFER => ...,     // POST /transfers, 201
+    ...
+    _ => ...404,
+}
+```
+
+(A `const` in a `match` arm is compared, not bound as a new name.)
+
 ### main.blood: the wiring
 
 From the outside in: `std.sys.Host` and `PoolTasks` (threads), the pool, `Db.Postgres`, a
-`setup` that fails early on a bad URL or password, then the worker pool and the server. On the
+`setup` that fails early on a bad URL or password, the warm-up, then the worker pool and the
+server. On the
 way out it stops the workers, waits for them, and closes every pooled connection.
 
 ## Tests
@@ -187,7 +213,7 @@ overdraft is refused by the `CHECK`; a bad amount fails before any query. Withou
 
 They use one plain connection and `c.tx { }`, not the pool. The pool and the HTTP side were
 checked by hand with curl: every row of the tables above, plus 60 transfers sent 30 at a time
-(all `200`, and the total money stayed 15000).
+(all accepted, and the total money stayed 15000).
 
 Blood runs tests in parallel and these all reset the same tables, so each test first takes a
 Postgres advisory lock (`pg_advisory_lock(4242)`). The tests take turns.
@@ -213,6 +239,8 @@ Postgres advisory lock (`pg_advisory_lock(4242)`). The tests take turns.
   server answers `sslmode=prefer` with plain TCP, so this ran without TLS (the password still
   goes as SCRAM-SHA-256, never in clear).
 - `pg.dial_tcp` connects over IPv4 only.
+- A known path with the wrong method (`DELETE /transfers`) gets the same `404` as an unknown
+  path, not `405 Method Not Allowed`.
 - A full pool answers 503 at once instead of waiting. With 4 workers and 4 connections it does
   not happen here.
 - The transfer log's ids skip a number after a rollback: Postgres does not roll back

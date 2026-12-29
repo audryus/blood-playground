@@ -4,8 +4,11 @@
 /// |--------|--------------|-------------------------------------------------------|
 /// | GET    | `/accounts`  | every account and its balance                         |
 /// | GET    | `/transfers` | the transfers that went through                       |
-/// | POST   | `/transfer`  | `{"from":"alice","to":"bob","amount":2500}`          |
+/// | POST   | `/transfers` | a new one: `{"from":"alice","to":"bob","amount":2500}` |
 /// | POST   | `/reset`     | back to alice 100.00, bob 50.00, carol 0.00           |
+///
+/// A route is a method *and* a path: `GET /transfers` and `POST /transfers` are two routes with
+/// two ids, so `run_route` never has to look at the method.
 ///
 /// The routes are declared with `.Worker {}`: `pkg/http` runs them on worker threads, because a
 /// query blocks until Postgres answers and the reactor thread must stay free for other
@@ -13,16 +16,16 @@
 namespace pgtx
 
 priv const R_ACCOUNTS: u32 = 0
-priv const R_TRANSFERS: u32 = 1
-priv const R_TRANSFER: u32 = 2
+priv const R_LIST_TRANSFERS: u32 = 1
+priv const R_CREATE_TRANSFER: u32 = 2
 priv const R_RESET: u32 = 3
 
 /// The route table, and the reactor-side handler.
 pub layer Routes: http.Exchange needs { Db, std.sys.Net, std.sys.Poll } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/accounts", R_ACCOUNTS, .Worker {})?
-        b.add_with_plan(.Get, "/transfers", R_TRANSFERS, .Worker {})?
-        b.add_with_plan(.Post, "/transfer", R_TRANSFER, .Worker {})?
+        b.add_with_plan(.Get, "/transfers", R_LIST_TRANSFERS, .Worker {})?
+        b.add_with_plan(.Post, "/transfers", R_CREATE_TRANSFER, .Worker {})?
         b.add_with_plan(.Post, "/reset", R_RESET, .Worker {})?
     }
 
@@ -55,23 +58,25 @@ priv fn answer(route: u32, req: http.Request) -> http.Response needs { Db, std.s
 
 /// The route's work. Each route is one `within { ... }`: one connection, one transaction.
 priv fn run_route(route: u32, req: http.Request) -> http.Response needs { Db, std.sys.Net, std.sys.Poll } fails { Busy, pg.Error, NoAccount, BadTransfer, http.Answered } {
-    if route == R_ACCOUNTS {
-        let list = within { mut c => accounts(mut c)? }?
-        return http.Response.json(200, list)
+    match route {
+        R_ACCOUNTS => {
+            let list = within { mut c => accounts(mut c)? }?
+            http.Response.json(200, list)
+        }
+        R_LIST_TRANSFERS => {
+            let list = within { mut c => transfers(mut c)? }?
+            http.Response.json(200, list)
+        }
+        R_CREATE_TRANSFER => {
+            // A body that is not a Transfer fails with `http.Answered` (a ready 422 answer).
+            let t: Transfer = req.json()?
+            let id = within { mut c => transfer(mut c, t)? }?
+            http.Response.json(201, Logged { id: id, from: t.from.clone(), to: t.to.clone(), amount: t.amount })
+        }
+        R_RESET => {
+            within { mut c => reset(mut c)? }?
+            http.Response.status(204)
+        }
+        _ => http.Response.error_json(404, "not_found", "try GET /accounts"),
     }
-    if route == R_TRANSFERS {
-        let list = within { mut c => transfers(mut c)? }?
-        return http.Response.json(200, list)
-    }
-    if route == R_TRANSFER {
-        // A body that is not a Transfer fails with `http.Answered` (a ready 422 answer).
-        let t: Transfer = req.json()?
-        let id = within { mut c => transfer(mut c, t)? }?
-        return http.Response.json(200, Logged { id: id, from: t.from.clone(), to: t.to.clone(), amount: t.amount })
-    }
-    if route == R_RESET {
-        within { mut c => reset(mut c)? }?
-        return http.Response.status(204)
-    }
-    http.Response.error_json(404, "not_found", "try GET /accounts")
 }

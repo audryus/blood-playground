@@ -97,3 +97,26 @@ pub fn within<T>(body: |mut pg.Conn| -> T from { body } fails E) -> T needs { Db
     defer Db.release(move lease)
     lease.conn.tx(body)?
 }
+
+/// Opens `n` connections now, so the first requests don't pay for connecting (the pool itself
+/// only connects on demand). They are all held at once, or `acquire` would hand back the same
+/// idle one every time; then they all go back to the pool.
+pub fn warm_up(n: u64) needs { Db } fails { pg.Error } {
+    let held = Vec.new_linear<Lease>()
+    let r = try open_n(mut held, n)
+    // Given back even when the third connect fails: a lease is linear, and a leak would not
+    // compile.
+    held.drain_with { move l => Db.release(move l) }
+    if r is .Err(e) { fail e }
+}
+
+priv fn open_n(mut held: Vec<Lease>, n: u64) needs { Db } fails { pg.Error } {
+    for _ in 0..n {
+        // A full pool is already warm: stop there.
+        let lease = Db.acquire() catch {
+            Busy {} => return,
+            e => fail e,
+        }
+        held.push_linear(move lease)
+    }
+}
