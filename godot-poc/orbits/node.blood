@@ -1,0 +1,80 @@
+namespace orbits
+
+/// The `Orbits` node Godot sees: a `Node2D` that owns a `Sky`, steps it every frame, draws it,
+/// and emits `lap(moon, laps)` when a moon comes round.
+pub struct Orbits {
+    body: godot.Node2D
+    sky: Sky
+    /// Pixels between rings.
+    radius: f64
+}
+
+const ORBITS: std.hot.BoxKey<Orbits> = godot.key<Orbits>()
+
+fn Orbits.new() -> Orbits needs { godot.Engine } {
+    Orbits {
+        body: godot.Node2D.from_address(godot.this().pointer())
+        sky: Sky.new(4, 0.5)
+        radius: 48.0
+    }
+}
+
+fn Orbits.process(mut orbits: Orbits, delta: f64) needs { godot.Engine } {
+    let finished = orbits.sky.step(delta)
+    for index in finished {
+        let laps = orbits.sky.moons[index.to_u64()].laps
+        godot.emit(mut orbits, "lap", [godot.arg(index), godot.arg(laps)])
+    }
+    orbits.body.as_canvas_item().queue_redraw()
+}
+
+fn Orbits.draw(mut orbits: Orbits) needs { godot.Engine } {
+    let canvas = orbits.body.as_canvas_item()
+    let centre = godot.Vector2 { x: 0.0, y: 0.0 }
+    let ring_color = godot.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.15 }
+    let sun = godot.Color { r: 1.0, g: 0.78, b: 0.25, a: 1.0 }
+    canvas.draw_circle(centre, orbits.radius * 0.45, sun)
+    for moon in orbits.sky.moons {
+        canvas.draw_circle(centre, moon.ring * orbits.radius, ring_color, false, 1.0, true)
+        let (x, y) = moon.offset(orbits.radius)
+        let at = godot.Vector2 { x: x.to_f32(), y: y.to_f32() }
+        let shade = (0.4 + 0.15 * moon.ring).to_f32()
+        canvas.draw_circle(at, 7.0, godot.Color { r: 0.35, g: shade, b: 1.0, a: 1.0 })
+    }
+}
+
+fn Orbits.reset(mut orbits: Orbits) needs { godot.Engine } {
+    orbits.sky = Sky.new(orbits.sky.moons.len().to_i64(), orbits.sky.speed)
+    orbits.body.as_canvas_item().queue_redraw()
+}
+
+fn Orbits.set_moons(mut orbits: Orbits, count: i64) {
+    let n = std.num.clamp(count, 1, 12)
+    orbits.sky = Sky.new(n, orbits.sky.speed)
+}
+
+fn describe_orbits(mut library: godot.Library) needs { godot.Engine } {
+    library.class("Orbits", "Node2D", Orbits.new) { class =>
+        class.key(ORBITS)
+        godot.Node.on_process(mut class, Orbits.process)
+        godot.CanvasItem.on_draw(mut class, Orbits.draw)
+        class.property_hinted("moons", godot.PROPERTY_HINT_RANGE, "1,12,1", { o => o.sky.moons.len().to_i64() }, { o, v => o.set_moons(v) })
+        class.property_hinted("speed", godot.PROPERTY_HINT_RANGE, "0,4,0.05", { o => o.sky.speed }, { o, v => o.sky.speed = v })
+        class.property_hinted("radius", godot.PROPERTY_HINT_RANGE, "8,200,1", { o => o.radius }, { o, v => o.radius = v })
+        class.read_only_property("total_laps", { o => o.sky.total_laps() })
+        class.method0("reset", Orbits.reset)
+        class.signal("lap") { signal =>
+            signal.argument<i64>("moon")
+            signal.argument<i64>("laps")
+        }
+    }
+}
+
+/// The entry point named in `project/orbits.gdextension`.
+@export("godot_blood_init")
+pub fn init(get_proc_address: u64, handle: u64, initialization: u64) -> u8 needs { godot.Engine } {
+    godot.run(get_proc_address, handle, initialization) { library =>
+        describe_orbits(mut library)
+        library.startup() { godot.print("orbits: Blood extension loaded") }
+    }
+}

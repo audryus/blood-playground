@@ -1,0 +1,43 @@
+namespace orbits
+
+test "moons start on their own rings, at angle zero" {
+    let sky = Sky.new(3, 1.0)
+    assert sky.moons.len() == 3
+    assert sky.moons[2].ring == 3.0
+    let (x, y) = sky.moons[1].offset(10.0)
+    assert x == 20.0
+    assert y == 0.0
+}
+
+test "the inner moon finishes a lap after one second at speed 1" {
+    let sky = Sky.new(2, 1.0)
+    let none = sky.step(0.5)
+    assert none.is_empty()
+    let done = sky.step(0.5)
+    assert done.len() == 1
+    assert done[0] == 0
+    assert sky.moons[0].laps == 1
+    assert sky.moons[1].laps == 0
+}
+
+test "outer moons are slower" {
+    assert turn_rate(1.0, 4.0) == 0.125
+    assert turn_rate(1.0, 1.0) > turn_rate(1.0, 2.0)
+}
+
+test "a quarter turn points down the y axis" {
+    let sky = Sky.new(1, 1.0)
+    let _ = sky.step(0.25)
+    let (x, y) = sky.moons[0].offset(100.0)
+    assert x.abs() < 0.000001
+    assert (y - 100.0).abs() < 0.000001
+}
+
+test "many small steps count laps like one big step" {
+    let sky = Sky.new(3, 2.0)
+    for _ in 0..600 { let _ = sky.step(1.0 / 60.0) }
+    // 10 s at speed 2: ring 1 makes 20 laps, ring 2 about 7.07, ring 3 about 3.85
+    assert sky.moons[0].laps == 20 || sky.moons[0].laps == 19
+    assert sky.moons[1].laps == 7
+    assert sky.moons[2].laps == 3
+}

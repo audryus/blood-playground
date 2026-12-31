@@ -1,0 +1,16 @@
+/// A Godot 4 extension written in Blood, with the godot-blood binding.
+///
+/// `sim.blood` is plain Blood (no engine, tested with `blood test`); `node.blood` turns it into
+/// an `Orbits` node that Godot loads from `project/bin/liborbits.so`.
+///
+/// The binding is not on a registry and its packages point at each other by path, so a git
+/// `Dep` cannot lock it: `make vendor` clones it at a pinned commit into `../vendor/`, and the workspace lists its two packages.
+Package {
+    name: "orbits"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "godot", source: .Path { path: "../vendor/godot-blood/godot" }, allow_ffi: true }
+        Dep { name: "godot_classes", source: .Path { path: "../vendor/godot-blood/classes" }, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["godot_blood_init"] }
+}

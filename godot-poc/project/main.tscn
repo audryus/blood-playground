@@ -1,0 +1,17 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://main.gd" id="1"]
+
+[node name="Main" type="Node2D"]
+script = ExtResource("1")
+
+[node name="Orbits" type="Orbits" parent="."]
+position = Vector2(320, 240)
+moons = 4
+speed = 0.5
+radius = 48.0
+
+[node name="Hud" type="Label" parent="."]
+offset_left = 12.0
+offset_top = 8.0
+text = "laps: 0"

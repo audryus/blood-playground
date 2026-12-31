@@ -1,0 +1,61 @@
+namespace orbits
+
+/// One moon on a circular orbit. `angle` is in turns (1.0 = one full lap), so a lap is just
+/// the integer part going up.
+@derive(Copy)
+pub struct Moon {
+    pub ring: f64
+    pub angle: f64
+    pub laps: i64
+}
+
+/// The whole simulation: no engine calls, so all of it runs under `blood test`.
+pub struct Sky {
+    pub moons: Vec<Moon>
+    /// Turns per second of the innermost moon. Outer moons are slower (Kepler-ish: 1/r^1.5).
+    pub speed: f64
+}
+
+pub const TAU: f64 = 6.283185307179586
+
+/// `count` moons on rings 1, 2, 3, ... (in units of the node's `radius`).
+pub fn Sky.new(count: i64, speed: f64) -> Sky {
+    let moons: Vec<Moon> = []
+    for i in 0..count.to_u64() {
+        moons.push(Moon { ring: (i + 1).to_f64(), angle: 0.0, laps: 0 })
+    }
+    Sky { moons, speed }
+}
+
+/// Turns per second for a moon on `ring`.
+pub fn turn_rate(speed: f64, ring: f64) -> f64 { speed / (ring * ring.sqrt()) }
+
+/// Advance by `delta` seconds; returns the index of every moon that finished a lap.
+pub fn Sky.step(mut sky: Sky, delta: f64) -> Vec<i64> {
+    let finished: Vec<i64> = []
+    let speed = sky.speed
+    let i: u64 = 0
+    for moon in mut sky.moons {
+        moon.angle += turn_rate(speed, moon.ring) * delta
+        let whole = moon.angle.floor().to_i64()
+        if whole > moon.laps {
+            moon.laps = whole
+            finished.push(i.to_i64())
+        }
+        i += 1
+    }
+    finished
+}
+
+/// Where a moon is, relative to the centre, with the ring spacing `radius` in pixels.
+pub fn Moon.offset(moon: Moon, radius: f64) -> (f64, f64) {
+    let r = moon.ring * radius
+    let a = moon.angle * TAU
+    (r * a.cos(), r * a.sin())
+}
+
+pub fn Sky.total_laps(sky: Sky) -> i64 {
+    let total: i64 = 0
+    for moon in sky.moons { total += moon.laps }
+    total
+}
