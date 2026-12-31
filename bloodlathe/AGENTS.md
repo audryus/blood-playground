@@ -1,0 +1,3 @@
+This folder runs [bloodlathe](https://github.com/Sstobo/bloodlathe). `vendor/bloodlathe` is a pinned clone of it (`make vendor`); never edit it. Its own `vendor/bloodlathe/AGENTS.md` is the guide from picture to character: read it first, and run its commands from `vendor/bloodlathe`.
+Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
+Run `make test` after edits. Put the user's pictures in `pictures/`. On Linux nothing makes the drawings by itself: give the user the words from `./bloodlathe orders NAME` and wait for each picture.

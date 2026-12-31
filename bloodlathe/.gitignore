@@ -1,0 +1,4 @@
+vendor/
+# your own pictures and the drawings made from them stay local
+pictures/*
+!pictures/.gitkeep
