@@ -1,4 +1,4 @@
-# make vendor       clone godot-blood at the pinned commit into vendor/ (once)
+# make vendor       clone godot-blood at the pinned commit and patch it for Blood 0.0.30 (once)
 # make test         Blood tests for the simulation - no Godot needed
 # make build        compile orbits to project/bin/liborbits.so
 # make run          build, then open the scene in a Godot window
@@ -17,11 +17,13 @@ LIB    := project/bin/liborbits.so
 
 .PHONY: vendor test build run godot-test edit check clean
 
-vendor: $(VENDOR)/workspace.blood
+vendor: $(VENDOR)/.patched
 
-$(VENDOR)/workspace.blood:
-	git clone -q $(REPO) $(VENDOR)
-	git -C $(VENDOR) checkout -q $(REV)
+$(VENDOR)/.patched: patch-binding.sh
+	[ -d $(VENDOR) ] || git clone -q $(REPO) $(VENDOR)
+	git -C $(VENDOR) checkout -q --force $(REV)
+	sh patch-binding.sh
+	touch $@
 
 test: vendor
 	$(BLOOD) test orbits

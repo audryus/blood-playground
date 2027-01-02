@@ -8,7 +8,7 @@ the Inspector, and emits a `lap` signal that a short GDScript HUD listens to.
 ![orbits running in Godot](shot.png)
 
 ```
-make vendor       # clone godot-blood at the pinned commit into vendor/ (once)
+make vendor       # clone godot-blood at the pinned commit and patch it (once)
 make test         # 5 Blood tests for the simulation, no Godot needed
 make run          # build the .so and open the scene in Godot
 make godot-test   # build, then check the extension headless: prints CHECK PASS
@@ -76,8 +76,12 @@ workspace. So `make vendor` clones the binding at a pinned commit (`d7042bd`, 20
 
 ## Checked on
 
-Blood 0.0.25 and the official Godot 4.7.2 Linux build, 2026-12-30. The binding says it targets
-Blood 0.0.23, but it builds and runs on 0.0.25 with no changes. `make godot-test`:
+Blood 0.0.30 and Godot 4.7.2 (Arch package), 2027-01-02. Before that: Blood 0.0.25 and the
+official Godot 4.7.2 Linux build, 2026-12-30.
+
+The binding targets Blood 0.0.23. It builds on 0.0.25 with no changes, but not on 0.0.30: values
+that go into Godot must now be `std.Storable`. `patch-binding.sh` adds this to the clone, and
+`make vendor` runs it. `make godot-test`:
 
 ```
 orbits: Blood extension loaded
