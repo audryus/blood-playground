@@ -1,0 +1,152 @@
+namespace crypt
+
+const DT: f64 = 1.0 / 60.0
+
+fn run(mut game: Game, input: Input, seconds: f64) {
+    for _ in 0..(seconds * 60.0).to_u64() { game.step(input, DT) }
+}
+
+/// A game in an empty room with one skeleton right in front of the hero.
+fn duel(kind: Kind, distance: f64) -> Game {
+    let game = Game.new()
+    game.boxes = []
+    game.hero.at = vec3(0.0, 0.0, 5.0)
+    game.phase = .Fight
+    game.wave = 1
+    game.skeletons.push(Skeleton { kind, at: vec3(0.0, 0.0, 5.0 - distance), face: 0.0, health: kind.stats().health, mood: .Chasing, clock: 0.0, struck: false })
+    game
+}
+
+/// Put the middle of the picture on a point.
+fn aim_at(mut game: Game, point: Vec3) {
+    for _ in 0..4 {
+        let want = point.sub(game.shot().eye)
+        game.rig.yaw = std.f64.atan2(-want.x, -want.z)
+        game.rig.pitch = std.f64.atan2(want.y, std.f64.hypot(want.x, want.z))
+    }
+}
+
+fn saw(game: Game, what: str) -> bool {
+    for event in game.events {
+        if event.what == what { return true }
+    }
+    false
+}
+
+test "forward goes where the camera looks" {
+    let game = Game.new()
+    game.boxes = []
+    run(mut game, Input { forward: 1.0 }, 1.0)
+    assert game.hero.at.z < 0.6 && game.hero.at.x.abs() < 0.01
+    game.rig.yaw = -std.f64.HALF_PI
+    run(mut game, Input { forward: 1.0 }, 1.0)
+    assert game.hero.at.x > 4.0
+}
+
+test "two keys are not faster than one, and sprint is faster" {
+    let one = Game.new()
+    let two = Game.new()
+    let fast = Game.new()
+    let start = one.hero.at
+    run(mut one, Input { forward: -1.0 }, 0.5)
+    run(mut two, Input { forward: -1.0, strafe: 1.0 }, 0.5)
+    run(mut fast, Input { forward: -1.0, sprint: true }, 0.5)
+    let plain = flat_distance(one.hero.at, start)
+    assert (flat_distance(two.hero.at, start) - plain).abs() < 0.01
+    assert flat_distance(fast.hero.at, start) > plain * 1.3
+}
+
+test "walls stop the hero" {
+    let game = Game.new()
+    run(mut game, Input { forward: -1.0, sprint: true }, 5.0)
+    assert game.hero.at.z <= HALF - HERO_RADIUS + 0.001
+}
+
+test "a bolt flies to the point under the crosshair" {
+    let game = duel(.Warrior, 9.0)
+    aim_at(mut game, vec3(0.0, 1.0, -4.0))
+    game.step(Input { fire: true }, DT)
+    assert saw(game, "shot")
+    run(mut game, Input {}, 0.5)
+    assert game.skeletons[0].health == Kind.Warrior.stats().health - BOLT_DAMAGE
+}
+
+test "a head shot hurts more" {
+    let game = duel(.Warrior, 9.0)
+    aim_at(mut game, vec3(0.0, 1.85, -4.0))
+    game.step(Input { fire: true }, DT)
+    run(mut game, Input {}, 0.5)
+    assert game.skeletons[0].health == Kind.Warrior.stats().health - HEAD_DAMAGE
+}
+
+test "a box stops a bolt" {
+    let game = duel(.Warrior, 9.0)
+    game.boxes.push(Solid.around(0.0, 0.0, 3.0, 0.5, 4.0))
+    aim_at(mut game, vec3(0.0, 1.0, -4.0))
+    game.step(Input { fire: true }, DT)
+    run(mut game, Input {}, 0.4)
+    assert game.skeletons[0].health == Kind.Warrior.stats().health
+}
+
+test "the crossbow needs time to reload" {
+    let game = duel(.Warrior, 18.0)
+    run(mut game, Input { fire: true }, 1.0)
+    assert game.shots == 2
+}
+
+test "a blow lands, and a roll goes through it" {
+    let hit = duel(.Minion, 1.2)
+    run(mut hit, Input {}, 0.6)
+    assert hit.hero.health == HERO_HEALTH - Kind.Minion.stats().damage
+    let safe = duel(.Minion, 1.2)
+    run(mut safe, Input {}, 0.4)
+    safe.step(Input { roll: true, strafe: 1.0 }, DT)
+    run(mut safe, Input {}, 0.3)
+    assert safe.hero.health == HERO_HEALTH
+}
+
+test "standing still loses the game, and then nothing hurts any more" {
+    let game = duel(.Warrior, 1.2)
+    run(mut game, Input {}, 12.0)
+    assert game.phase == Phase.Lost
+    assert game.hero.health == 0
+}
+
+test "a potion heals, but not above full" {
+    let game = duel(.Warrior, 18.0)
+    game.potions[0] = Potion { there: true, at: game.hero.at }
+    run(mut game, Input {}, 0.1)
+    assert game.potions[0].there
+    game.hero.health = 90
+    run(mut game, Input {}, 0.1)
+    assert !game.potions[0].there
+    assert game.hero.health == HERO_HEALTH
+}
+
+test "waves grow" {
+    assert wave_of(1).len() == 3
+    assert wave_of(LAST_WAVE).len() > wave_of(3).len()
+    let game = Game.new()
+    run(mut game, Input {}, 3.2)
+    assert game.phase == Phase.Fight && game.wave == 1
+    assert game.left() == 3
+}
+
+test "skeletons walk around a box to reach the hero" {
+    let game = duel(.Minion, 8.0)
+    game.boxes.push(Solid.around(0.0, 1.0, 2.0, 1.0, 3.0))
+    run(mut game, Input {}, 8.0)
+    assert game.hero.health < HERO_HEALTH
+}
+
+test "the bot can win the whole game" {
+    let game = Game.new()
+    let steps: u64 = 0
+    while !game.is_over() && steps < 60 * 300 {
+        let input = bot(game, DT)
+        game.step(input, DT)
+        steps += 1
+    }
+    dbg("bot: ${steps / 60} s, wave ${game.wave}, kills ${game.kills}, heads ${game.heads}, shots ${game.shots}, health ${game.hero.health}")
+    assert game.phase == Phase.Won
+}

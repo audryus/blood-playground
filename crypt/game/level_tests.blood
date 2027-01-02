@@ -1,0 +1,24 @@
+namespace crypt
+
+test "graves are free, and not inside a box" {
+    let boxes = solids(props())
+    for grave in graves() {
+        assert flat_distance(settle(boxes, grave, 0.5), grave) < 0.001
+    }
+}
+
+test "every grave has a way to every other grave" {
+    let boxes = solids(props())
+    for start in graves() {
+        for goal in graves() {
+            let at = start
+            let steps: u64 = 0
+            while flat_distance(at, goal) > 0.5 && steps < 1500 {
+                let way = next_step(boxes, at, goal, 0.5).sub(at).unit()
+                at = settle(boxes, at.add(way.times(0.05)), 0.5)
+                steps += 1
+            }
+            assert flat_distance(at, goal) <= 0.5
+        }
+    }
+}

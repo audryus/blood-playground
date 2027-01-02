@@ -1,0 +1,558 @@
+namespace crypt
+
+/// What the player asks for in one step. Turns are in radians, `strafe` and `forward` are -1..1.
+@derive(Copy)
+pub struct Input {
+    pub turn: f64 = 0.0
+    pub tilt: f64 = 0.0
+    pub strafe: f64 = 0.0
+    pub forward: f64 = 0.0
+    pub sprint: bool = false
+    pub aim: bool = false
+    pub fire: bool = false
+    /// True only in the step where the key goes down.
+    pub roll: bool = false
+    pub swap: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// A short rest before the next wave.
+    Rest
+    Fight
+    Won
+    Lost
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Minion
+    Runner
+    Warrior
+}
+
+@derive(Copy, Eq)
+pub enum Mood {
+    Rising
+    Chasing
+    Striking
+    Reeling
+    Dead
+}
+
+/// The numbers that make one kind of skeleton different from another.
+@derive(Copy)
+pub struct Stats {
+    pub health: i64
+    pub speed: f64
+    pub damage: i64
+    /// Seconds from the start of a swing to the blow, and to the end of the swing.
+    pub blow: f64
+    pub swing: f64
+    /// Some skeletons are too heavy to stop with one bolt.
+    pub reels: bool
+}
+
+pub fn Kind.stats(kind: Kind) -> Stats {
+    match kind {
+        .Minion => Stats { health: 60, speed: 2.3, damage: 12, blow: 0.5, swing: 1.05, reels: true }
+        .Runner => Stats { health: 40, speed: 4.3, damage: 8, blow: 0.4, swing: 0.9, reels: true }
+        .Warrior => Stats { health: 170, speed: 1.9, damage: 28, blow: 0.8, swing: 1.6, reels: false }
+    }
+}
+
+@derive(Copy)
+pub struct Skeleton {
+    pub kind: Kind
+    pub at: Vec3
+    /// Turn around y, for the model.
+    pub face: f64
+    pub health: i64
+    pub mood: Mood
+    /// Seconds since the mood began.
+    pub clock: f64
+    /// This swing has already hit or missed.
+    pub struck: bool
+}
+
+pub struct Hero {
+    pub at: Vec3
+    pub face: f64
+    pub health: i64
+    /// Metres per second along the camera's forward and right, for the animation.
+    pub ahead: f64
+    pub aside: f64
+    /// Seconds left of a roll, and until the next roll is allowed.
+    pub rolling: f64
+    pub roll_wait: f64
+    pub roll_dir: Vec3
+    pub reload: f64
+    /// Seconds to keep looking where the camera looks after a shot.
+    pub alert: f64
+}
+
+@derive(Copy, Eq)
+pub enum Flight {
+    Free
+    Flying
+    /// Stays in the wall it hit for a while.
+    Stuck
+}
+
+@derive(Copy)
+pub struct Bolt {
+    pub flight: Flight
+    pub at: Vec3
+    pub dir: Vec3
+    pub clock: f64
+}
+
+@derive(Copy)
+pub struct Potion {
+    pub there: bool
+    pub at: Vec3
+}
+
+/// Something that happened in a step. The engine side turns these into sounds and effects.
+pub struct Event {
+    pub what: str
+    pub at: Vec3
+    /// A wave number, a damage, or a health: see the place that makes the event.
+    pub amount: i64
+}
+
+pub const HERO_RADIUS: f64 = 0.45
+pub const HERO_HEALTH: i64 = 100
+pub const ROLL_TIME: f64 = 0.42
+pub const RELOAD_TIME: f64 = 0.6
+pub const BOLT_SPEED: f64 = 45.0
+pub const BOLT_DAMAGE: i64 = 40
+pub const HEAD_DAMAGE: i64 = 100
+pub const MAX_BOLTS: u64 = 16
+pub const MAX_POTIONS: u64 = 6
+pub const LAST_WAVE: i64 = 5
+pub const RISE_TIME: f64 = 1.6
+/// A skeleton starts a swing at this distance from the hero, and the blow lands a bit farther.
+pub const REACH: f64 = 1.5
+priv const BLOW_REACH: f64 = 2.0
+priv const BODY_RADIUS: f64 = 0.5
+priv const HEAD_RADIUS: f64 = 0.46
+priv const HEAD_HEIGHT: f64 = 1.72
+priv const AIM_REACH: f64 = 60.0
+
+/// The whole game. No engine calls, so it runs under `blood test`.
+pub struct Game {
+    pub rig: Rig
+    pub hero: Hero
+    /// Dead skeletons stay in the list, so an index always means the same skeleton.
+    pub skeletons: Vec<Skeleton>
+    pub bolts: Vec<Bolt>
+    pub potions: Vec<Potion>
+    pub boxes: Vec<Solid>
+    pub phase: Phase
+    pub wave: i64
+    /// Seconds since the phase began.
+    pub clock: f64
+    /// Skeletons of this wave that are still under the floor.
+    pub waiting: Vec<Kind>
+    pub next_rise: f64
+    pub kills: i64
+    pub heads: i64
+    pub shots: i64
+    /// What happened in the last step.
+    pub events: Vec<Event>
+    graves: Vec<Vec3>
+    grave: u64
+}
+
+pub fn Game.new() -> Game {
+    let bolts: Vec<Bolt> = []
+    for _ in 0..MAX_BOLTS {
+        bolts.push(Bolt { flight: .Free, at: vec3(0.0, 0.0, 0.0), dir: vec3(0.0, 0.0, 1.0), clock: 0.0 })
+    }
+    let potions: Vec<Potion> = []
+    for _ in 0..MAX_POTIONS { potions.push(Potion { there: false, at: vec3(0.0, 0.0, 0.0) }) }
+    Game {
+        rig: Rig.new(0.0)
+        hero: Hero {
+            at: vec3(0.0, 0.0, 5.0)
+            face: std.f64.PI
+            health: HERO_HEALTH
+            ahead: 0.0
+            aside: 0.0
+            rolling: 0.0
+            roll_wait: 0.0
+            roll_dir: vec3(0.0, 0.0, -1.0)
+            reload: 0.0
+            alert: 0.0
+        }
+        skeletons: []
+        bolts
+        potions
+        boxes: solids(props())
+        phase: .Rest
+        wave: 0
+        clock: 0.0
+        waiting: []
+        next_rise: 0.0
+        kills: 0
+        heads: 0
+        shots: 0
+        events: []
+        graves: graves()
+        grave: 0
+    }
+}
+
+/// The skeletons of a wave, in the order they climb out.
+pub fn wave_of(wave: i64) -> Vec<Kind> {
+    let minions = wave + 2
+    let runners = std.num.max(wave - 1, 0)
+    let warriors = std.num.max(wave - 2, 0)
+    let all: Vec<Kind> = []
+    for i in 0..minions {
+        all.push(.Minion)
+        if i < runners { all.push(.Runner) }
+        if i < warriors { all.push(.Warrior) }
+    }
+    all
+}
+
+pub fn Hero.is_rolling(hero: Hero) -> bool { hero.rolling > 0.0 }
+
+pub fn Game.is_over(game: Game) -> bool { game.phase is .Won | .Lost }
+
+pub fn Game.alive(game: Game) -> i64 {
+    let count: i64 = 0
+    for one in game.skeletons {
+        if one.mood != Mood.Dead { count += 1 }
+    }
+    count
+}
+
+/// Skeletons the player still has to beat in this wave.
+pub fn Game.left(game: Game) -> i64 { game.alive() + game.waiting.len().to_i64() }
+
+pub fn Game.shot(game: Game) -> Shot { game.rig.shot(game.hero.at, game.boxes) }
+
+priv fn Game.tell(mut game: Game, what: str, at: Vec3, amount: i64) {
+    game.events.push(Event { what: what.clone(), at, amount })
+}
+
+/// Advance by `dt` seconds.
+pub fn Game.step(mut game: Game, input: Input, dt: f64) {
+    game.events.clear()
+    game.clock += dt
+    game.rig.look(input.turn, input.tilt)
+    if input.swap { game.rig.wants_side = -game.rig.wants_side }
+    if game.phase != Phase.Lost { game.move_hero(input, dt) }
+    game.rig.step(dt, input.aim && !game.hero.is_rolling() && game.phase != Phase.Lost, game.hero.at, game.boxes)
+    if !game.is_over() {
+        if input.fire { game.shoot() }
+        game.run_waves(dt)
+    }
+    game.move_skeletons(dt)
+    game.move_bolts(dt)
+    if !game.is_over() { game.pick_up() }
+}
+
+priv fn Game.move_hero(mut game: Game, input: Input, dt: f64) {
+    let hero = game.hero.clone()
+    hero.reload = std.f64.max(hero.reload - dt, 0.0)
+    hero.alert = std.f64.max(hero.alert - dt, 0.0)
+    hero.roll_wait = std.f64.max(hero.roll_wait - dt, 0.0)
+    let ahead = look_dir(game.rig.yaw, 0.0)
+    let right = right_dir(game.rig.yaw)
+    let wish = ahead.times(input.forward).add(right.times(input.strafe))
+    // Two keys together must not be faster than one.
+    if wish.length() > 1.0 { wish = wish.unit() }
+    let moving = wish.length() > 0.1
+    if input.roll && hero.roll_wait <= 0.0 {
+        hero.roll_dir = if moving { wish.unit() } else { ahead }
+        hero.rolling = ROLL_TIME
+        hero.roll_wait = ROLL_TIME + 0.45
+        game.tell("roll", hero.at, 0)
+    }
+    let velocity = vec3(0.0, 0.0, 0.0)
+    if hero.rolling > 0.0 {
+        hero.rolling -= dt
+        velocity = hero.roll_dir.times(8.5)
+        hero.face = facing(hero.roll_dir)
+    } else {
+        let sprinting = input.sprint && !input.aim && hero.alert <= 0.0
+        let speed = if input.aim { 2.4 } else if sprinting { 6.8 } else { 4.6 }
+        velocity = wish.times(speed)
+        if input.aim || hero.alert > 0.0 {
+            hero.face = turn_toward(hero.face, facing(ahead), 16.0 * dt)
+        } else if moving {
+            hero.face = turn_toward(hero.face, facing(wish), 12.0 * dt)
+        }
+    }
+    hero.ahead = velocity.dot(ahead)
+    hero.aside = velocity.dot(right)
+    hero.at = settle(game.boxes, hero.at.add(velocity.times(dt)), HERO_RADIUS)
+    game.hero = hero
+}
+
+/// The point under the crosshair: the first thing the middle of the picture shows.
+pub fn Game.aim_point(game: Game) -> Vec3 {
+    let shot = game.shot()
+    // Start level with the hero, so that things between the camera and the hero do not count.
+    let eye = shot.eye.add(shot.dir.times(game.rig.back))
+    let far = ray_level(game.boxes, eye, shot.dir, AIM_REACH, 0.0)
+    for one in game.skeletons { far = one.ray(eye, shot.dir, far).0 }
+    eye.add(shot.dir.times(far))
+}
+
+/// Where bolts start: the hand that holds the crossbow.
+pub fn Game.muzzle(game: Game) -> Vec3 {
+    let ahead = look_dir(game.rig.yaw, 0.0)
+    let right = right_dir(game.rig.yaw)
+    game.hero.at.add(vec3(0.0, 1.3, 0.0)).add(ahead.times(0.35)).add(right.times(0.25))
+}
+
+/// How far a ray flies before it meets this skeleton (or `reach`), and if that is the head.
+pub fn Skeleton.ray(one: Skeleton, from: Vec3, dir: Vec3, reach: f64) -> (f64, bool) {
+    if one.mood is .Dead | .Rising { return (reach, false) }
+    let head = ray_ball(from, dir, one.at.add(vec3(0.0, HEAD_HEIGHT, 0.0)), HEAD_RADIUS, reach)
+    let chest = ray_ball(from, dir, one.at.add(vec3(0.0, 0.95, 0.0)), BODY_RADIUS, reach)
+    let legs = ray_ball(from, dir, one.at.add(vec3(0.0, 0.4, 0.0)), BODY_RADIUS * 0.8, reach)
+    let body = std.f64.min(chest, legs)
+    if head < body { (head, true) } else { (body, false) }
+}
+
+priv fn Game.shoot(mut game: Game) {
+    if game.hero.reload > 0.0 || game.hero.is_rolling() { return }
+    let from = game.muzzle()
+    let dir = game.aim_point().sub(from).unit()
+    // Take a free bolt, or else the oldest one.
+    let slot: u64 = 0
+    let oldest = -1.0
+    for i in 0..game.bolts.len() {
+        let bolt = game.bolts[i]
+        let age = if bolt.flight == Flight.Free { 1000000.0 } else { bolt.clock }
+        if age > oldest {
+            oldest = age
+            slot = i
+        }
+    }
+    game.bolts[slot] = Bolt { flight: .Flying, at: from, dir, clock: 0.0 }
+    game.hero.reload = RELOAD_TIME
+    game.hero.alert = 1.0
+    game.shots += 1
+    game.tell("shot", from, 0)
+}
+
+priv fn Game.move_bolts(mut game: Game, dt: f64) {
+    for i in 0..game.bolts.len() {
+        let bolt = game.bolts[i]
+        bolt.clock += dt
+        match bolt.flight {
+            .Free => {}
+            .Stuck => {
+                if bolt.clock > 6.0 { bolt.flight = .Free }
+            }
+            .Flying => {
+                let step = BOLT_SPEED * dt
+                let wall = ray_level(game.boxes, bolt.at, bolt.dir, step, 0.0)
+                let near = wall
+                let target: Option<(u64, bool)> = .None
+                for j in 0..game.skeletons.len() {
+                    let (d, head) = game.skeletons[j].ray(bolt.at, bolt.dir, near)
+                    if d < near {
+                        near = d
+                        target = .Some((j, head))
+                    }
+                }
+                bolt.at = bolt.at.add(bolt.dir.times(near))
+                if target is .Some(hit) {
+                    bolt.flight = .Free
+                    game.hurt_skeleton(hit.0, hit.1, bolt.at)
+                } else if wall < step {
+                    bolt.flight = .Stuck
+                    bolt.clock = 0.0
+                    game.tell("thud", bolt.at, 0)
+                } else if bolt.clock > 2.0 {
+                    bolt.flight = .Free
+                }
+            }
+        }
+        game.bolts[i] = bolt
+    }
+}
+
+priv fn Game.hurt_skeleton(mut game: Game, index: u64, head: bool, at: Vec3) {
+    let one = game.skeletons[index]
+    let damage = if head { HEAD_DAMAGE } else { BOLT_DAMAGE }
+    one.health -= damage
+    if one.health <= 0 {
+        one.mood = .Dead
+        one.clock = 0.0
+        game.kills += 1
+        if head { game.heads += 1 }
+        game.tell(if head { "headshot" } else { "kill" }, at, damage)
+        // Every sixth skeleton leaves a potion.
+        if game.kills % 6 == 0 { game.drop_potion(one.at) }
+    } else {
+        if one.kind.stats().reels {
+            one.mood = .Reeling
+            one.clock = 0.0
+        }
+        game.tell(if head { "crack" } else { "hit" }, at, damage)
+    }
+    game.skeletons[index] = one
+}
+
+priv fn Game.drop_potion(mut game: Game, at: Vec3) {
+    for i in 0..game.potions.len() {
+        if !game.potions[i].there {
+            game.potions[i] = Potion { there: true, at }
+            return
+        }
+    }
+}
+
+priv fn Game.pick_up(mut game: Game) {
+    for i in 0..game.potions.len() {
+        let potion = game.potions[i]
+        if !potion.there || game.hero.health >= HERO_HEALTH { continue }
+        if flat_distance(potion.at, game.hero.at) < 1.1 {
+            game.potions[i] = Potion { there: false, at: potion.at }
+            game.hero.health = std.num.min(game.hero.health + 35, HERO_HEALTH)
+            game.tell("potion", potion.at, game.hero.health)
+        }
+    }
+}
+
+priv fn Game.enter(mut game: Game, phase: Phase) {
+    game.phase = phase
+    game.clock = 0.0
+}
+
+priv fn Game.run_waves(mut game: Game, dt: f64) {
+    match game.phase {
+        .Rest => {
+            if game.clock >= 3.0 {
+                game.wave += 1
+                game.waiting = wave_of(game.wave)
+                // `remove` from the front would move the whole list, so take from the back.
+                game.waiting.reverse()
+                game.next_rise = 0.0
+                game.enter(.Fight)
+                let at = game.hero.at
+                let wave = game.wave
+                game.tell("wave", at, wave)
+            }
+        }
+        .Fight => {
+            game.next_rise -= dt
+            if game.next_rise <= 0.0 && game.waiting.len() > 0 {
+                game.next_rise = 1.0
+                game.raise_one()
+            }
+            if game.left() == 0 {
+                let at = game.hero.at
+                if game.wave >= LAST_WAVE {
+                    game.enter(.Won)
+                    game.tell("won", at, 0)
+                } else {
+                    // Beside the last one, in case that is still there.
+                    game.drop_potion(vec3(game.wave.to_f64() * 1.5 - 3.75, 0.0, 2.5))
+                    game.enter(.Rest)
+                    let wave = game.wave
+                    game.tell("clear", at, wave)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Game.raise_one(mut game: Game) {
+    let next = try game.waiting.pop()
+    let .Ok(kind) = next else { return }
+    // Graves take turns, but never one right next to the hero.
+    for _ in 0..game.graves.len() {
+        game.grave = (game.grave + 1) % game.graves.len()
+        if flat_distance(game.graves[game.grave], game.hero.at) > 6.0 { break }
+    }
+    let at = game.graves[game.grave]
+    let face = facing(game.hero.at.sub(at))
+    game.skeletons.push(Skeleton { kind, at, face, health: kind.stats().health, mood: .Rising, clock: 0.0, struck: false })
+    game.tell("rise", at, 0)
+}
+
+priv fn Game.move_skeletons(mut game: Game, dt: f64) {
+    for i in 0..game.skeletons.len() {
+        let one = game.skeletons[i]
+        one.clock += dt
+        let stats = one.kind.stats()
+        let to_hero = flat_distance(one.at, game.hero.at)
+        match one.mood {
+            .Dead => {}
+            .Rising => {
+                if one.clock >= RISE_TIME { one.change(.Chasing) }
+            }
+            .Reeling => {
+                if one.clock >= 0.45 { one.change(.Chasing) }
+            }
+            .Striking => {
+                // It can turn while it lifts the weapon, but not after the blow.
+                if !one.struck { one.face = turn_toward(one.face, facing(game.hero.at.sub(one.at)), 3.0 * dt) }
+                if !one.struck && one.clock >= stats.blow {
+                    one.struck = true
+                    if to_hero < BLOW_REACH { game.hurt_hero(stats.damage) }
+                }
+                if one.clock >= stats.swing { one.change(.Chasing) }
+            }
+            .Chasing => {
+                if game.phase == Phase.Fight {
+                    if to_hero < REACH {
+                        one.change(.Striking)
+                        game.tell("swing", one.at, 0)
+                    } else {
+                        let goal = next_step(game.boxes, one.at, game.hero.at, BODY_RADIUS)
+                        let way = vec3(goal.x - one.at.x, 0.0, goal.z - one.at.z).unit()
+                        one.at = one.at.add(way.times(stats.speed * dt))
+                        one.face = turn_toward(one.face, facing(way), 8.0 * dt)
+                    }
+                }
+            }
+        }
+        if one.mood is .Chasing | .Striking | .Reeling {
+            one.at = settle(game.boxes, game.spread(i, one.at), BODY_RADIUS)
+        }
+        game.skeletons[i] = one
+    }
+}
+
+/// Keep a skeleton from standing inside another one.
+priv fn Game.spread(game: Game, index: u64, at: Vec3) -> Vec3 {
+    let p = at
+    for j in 0..game.skeletons.len() {
+        let other = game.skeletons[j]
+        if j == index || other.mood is .Dead | .Rising { continue }
+        let away = vec3(p.x - other.at.x, 0.0, p.z - other.at.z)
+        let gap = away.length()
+        if gap < 1.0 && gap > 0.0001 { p = p.add(away.times((1.0 - gap) * 0.5 / gap)) }
+    }
+    p
+}
+
+priv fn Skeleton.change(mut one: Skeleton, mood: Mood) {
+    one.mood = mood
+    one.clock = 0.0
+    one.struck = false
+}
+
+priv fn Game.hurt_hero(mut game: Game, damage: i64) {
+    // A roll goes through blows: that is what it is for.
+    if game.is_over() || game.hero.is_rolling() { return }
+    let at = game.hero.at
+    game.hero.health = std.num.max(game.hero.health - damage, 0)
+    game.tell("hurt", at, damage)
+    if game.hero.health == 0 {
+        game.enter(.Lost)
+        game.tell("lost", at, 0)
+    }
+}

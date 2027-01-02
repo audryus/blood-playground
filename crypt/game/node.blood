@@ -1,0 +1,320 @@
+namespace crypt
+
+/// The `Crypt` node that Godot sees. It owns the `Game`, turns keys and the mouse into an
+/// `Input`, steps the game every frame, and then puts the models where the game says.
+pub struct Crypt {
+    body: godot.Node3D
+    game: Game
+    /// Empty until the node is ready, then one stage. (A list, because Blood cannot change a
+    /// value inside an `Option` in place.)
+    stage: Vec<Stage>
+    /// Mouse movement since the last frame, in pixels.
+    mouse_x: f64
+    mouse_y: f64
+    /// Keys that count only when they go down.
+    held_roll: bool
+    held_swap: bool
+    autopilot: bool
+    /// False while the mouse is free: clicks and mouse moves are then not for the game.
+    playing: bool
+    /// Radians per pixel.
+    sensitivity: f64
+    time: f64
+}
+
+/// The nodes that `Crypt.ready` makes.
+struct Stage {
+    camera: godot.Camera3D
+    hero: Puppet
+    skeletons: Vec<Puppet>
+    bolts: Vec<godot.Node3D>
+    potions: Vec<godot.Node3D>
+    lights: Vec<godot.Light3D>
+}
+
+/// Where the head of the torch model is.
+priv const FLAME_Y: f64 = 0.52
+priv const FLAME_Z: f64 = 0.42
+
+const CRYPT: std.hot.BoxKey<Crypt> = godot.key<Crypt>()
+
+fn Crypt.new() -> Crypt needs { godot.Engine } {
+    Crypt {
+        body: godot.Node3D.from_address(godot.this().pointer())
+        game: Game.new()
+        stage: []
+        mouse_x: 0.0
+        mouse_y: 0.0
+        held_roll: false
+        held_swap: false
+        autopilot: false
+        playing: false
+        sensitivity: 0.0024
+        time: 0.0
+    }
+}
+
+fn Crypt.ready(mut crypt: Crypt) needs { godot.Engine } {
+    let root = crypt.body
+    // `add_child` can call back into this node, so lend it while the stage is built.
+    let made: Vec<Stage> = []
+    godot.lend(mut crypt) { => made.push(Stage.build(root)) }
+    crypt.stage = made
+    crypt.show()
+}
+
+fn Stage.build(root: godot.Node3D) -> Stage needs { godot.Engine } {
+    let lights: Vec<godot.Light3D> = []
+    for prop in props() {
+        let node = spawn_model(root, "dungeon/${prop.model}.glb")
+        node.set_position(to_godot(vec3(prop.x, prop.y, prop.z)))
+        node.set_rotation(to_godot(vec3(0.0, prop.turns.to_f64() * std.f64.HALF_PI, 0.0)))
+        if prop.model == "torch_mounted" {
+            let lamp = godot.OmniLight3D.new()
+            node.as_node().add_child(lamp)
+            lamp.as_node3d().set_position(to_godot(vec3(0.0, 0.9, 0.9)))
+            spawn_model(node, "../scenes/flame.tscn").set_position(to_godot(vec3(0.0, FLAME_Y, FLAME_Z)))
+            let light = lamp.as_light3d()
+            light.set_color(godot.Color { r: 1.0, g: 0.58, b: 0.25, a: 1.0 })
+            light.set_param(godot.Light3D.PARAM_RANGE, 11.0)
+            light.set_param(godot.Light3D.PARAM_ATTENUATION, 1.2)
+            lights.push(light)
+        }
+    }
+    let hero = Puppet.new(root, "characters/hero.glb")
+    for part in ["Knife", "Knife_Offhand", "Throwable", "1H_Crossbow"] { hero.hide(part) }
+    for legs in ["Walking_A", "Walking_Backwards", "Running_Strafe_Left", "Running_Strafe_Right"] { hero.mix_aim(legs) }
+    let camera = godot.Camera3D.new()
+    root.as_node().add_child(camera)
+    camera.make_current()
+    let bolts: Vec<godot.Node3D> = []
+    for _ in 0..MAX_BOLTS { bolts.push(spawn_model(root, "../scenes/bolt.tscn")) }
+    let potions: Vec<godot.Node3D> = []
+    for _ in 0..MAX_POTIONS { potions.push(spawn_model(root, "dungeon/bottle_A_green.glb")) }
+    Stage { camera, hero, skeletons: [], bolts, potions, lights }
+}
+
+fn Crypt.input(mut crypt: Crypt, event: godot.InputEvent) needs { godot.Engine } {
+    let .Some(motion) = event.cast<godot.InputEventMouseMotion>() else { return }
+    defer motion.release()
+    if !crypt.playing { return }
+    let moved = motion.get_screen_relative()
+    crypt.mouse_x += moved.x.to_f64()
+    crypt.mouse_y += moved.y.to_f64()
+}
+
+/// -1, 0 or 1 from two keys.
+fn axis(less: godot.Key, more: godot.Key) -> f64 needs { godot.Engine } {
+    let keys = godot.Input.singleton()
+    let value = 0.0
+    if keys.is_physical_key_pressed(less) { value -= 1.0 }
+    if keys.is_physical_key_pressed(more) { value += 1.0 }
+    value
+}
+
+fn Crypt.read_input(mut crypt: Crypt) -> Input needs { godot.Engine } {
+    let keys = godot.Input.singleton()
+    let playing = crypt.playing
+    // Aiming is slower, so small moves are easy.
+    let turn = crypt.sensitivity * std.f64.lerp(1.0, 0.5, crypt.game.rig.zoom)
+    let roll = keys.is_physical_key_pressed(godot.KEY_SPACE)
+    let swap = keys.is_physical_key_pressed(godot.KEY_Q)
+    let input = Input {
+        turn: -crypt.mouse_x * turn
+        tilt: -crypt.mouse_y * turn
+        strafe: axis(godot.KEY_A, godot.KEY_D)
+        forward: axis(godot.KEY_S, godot.KEY_W)
+        sprint: keys.is_physical_key_pressed(godot.KEY_SHIFT)
+        aim: playing && keys.is_mouse_button_pressed(godot.MOUSE_BUTTON_RIGHT)
+        fire: playing && keys.is_mouse_button_pressed(godot.MOUSE_BUTTON_LEFT)
+        roll: roll && !crypt.held_roll
+        swap: swap && !crypt.held_swap
+    }
+    crypt.held_roll = roll
+    crypt.held_swap = swap
+    crypt.mouse_x = 0.0
+    crypt.mouse_y = 0.0
+    input
+}
+
+fn Crypt.process(mut crypt: Crypt, delta: f64) needs { godot.Engine } {
+    // After a long pause (a window drag, for example) do not jump far ahead.
+    let dt = std.f64.min(delta, 0.05)
+    crypt.time += dt
+    let input = crypt.read_input()
+    if crypt.autopilot { input = bot(crypt.game, dt) }
+    crypt.game.step(input, dt)
+    crypt.show()
+    let events = std.mem.take(mut crypt.game.events)
+    for event in events {
+        godot.emit(mut crypt, "happened", [godot.arg(event.what), godot.arg(to_godot(event.at)), godot.arg(event.amount)])
+    }
+}
+
+/// Put every model where the game says it is.
+fn Crypt.show(mut crypt: Crypt) needs { godot.Engine } {
+    let root = crypt.body
+    // New skeletons need a model first. Adding one can call back into this node.
+    while crypt.puppets() < crypt.game.skeletons.len() {
+        let kind = crypt.game.skeletons[crypt.puppets()].kind
+        let made: Vec<Puppet> = []
+        godot.lend(mut crypt) { => made.push(new_skeleton(root, kind)) }
+        for puppet in move made { crypt.stage[0].skeletons.push(puppet) }
+    }
+    let time = crypt.time
+    for stage in mut crypt.stage { stage.show(crypt.game, time) }
+}
+
+fn Crypt.puppets(crypt: Crypt) -> u64 {
+    if crypt.stage.len() == 0 { crypt.game.skeletons.len() } else { crypt.stage[0].skeletons.len() }
+}
+
+fn new_skeleton(root: godot.Node3D, kind: Kind) -> Puppet needs { godot.Engine } {
+    let (model, weapon) = match kind {
+        .Minion => ("minion", "Skeleton_Blade")
+        .Runner => ("runner", "Skeleton_Blade")
+        .Warrior => ("warrior", "Skeleton_Axe")
+    }
+    let puppet = Puppet.new(root, "characters/$model.glb")
+    puppet.arm("weapons/$weapon.gltf")
+    puppet
+}
+
+fn Stage.show(mut stage: Stage, game: Game, time: f64) needs { godot.Engine } {
+    let shot = game.shot()
+    stage.camera.as_node3d().look_at_from_position(to_godot(shot.eye), to_godot(shot.eye.add(shot.dir)))
+    stage.camera.set_fov(shot.fov)
+    stage.hero.place(game.hero.at, game.hero.face)
+    stage.hero.act_hero(game)
+    for i in 0..stage.skeletons.len() { stage.skeletons[i].act_skeleton(game.skeletons[i]) }
+    for i in 0..stage.bolts.len() {
+        let bolt = game.bolts[i]
+        let node = stage.bolts[i]
+        node.set_visible(bolt.flight != Flight.Free)
+        if bolt.flight != Flight.Free && bolt.dir.y.abs() < 0.99 {
+            node.look_at_from_position(to_godot(bolt.at), to_godot(bolt.at.add(bolt.dir)))
+        }
+    }
+    for i in 0..stage.potions.len() {
+        let potion = game.potions[i]
+        let node = stage.potions[i]
+        node.set_visible(potion.there)
+        if potion.there {
+            node.set_position(to_godot(potion.at.add(vec3(0.0, 0.25 + 0.12 * (time * 2.5).sin(), 0.0))))
+            node.set_rotation(to_godot(vec3(0.0, time * 1.5, 0.0)))
+        }
+    }
+    // Torches flicker, each one a little differently.
+    let n = 0.0
+    for light in stage.lights {
+        let wave = (time * 9.0 + n * 2.1).sin() * 0.25 + (time * 23.0 + n).sin() * 0.15
+        light.set_param(godot.Light3D.PARAM_ENERGY, 3.2 + wave)
+        n += 1.0
+    }
+}
+
+fn Puppet.act_hero(mut puppet: Puppet, game: Game) needs { godot.Engine } {
+    let hero = game.hero.clone()
+    if game.phase == Phase.Lost { return puppet.play("Death_A", 0.1, 1.0) }
+    if hero.is_rolling() { return puppet.play("Dodge_Forward", 0.05, 0.95) }
+    let moving = std.f64.hypot(hero.ahead, hero.aside)
+    if game.rig.zoom > 0.3 || hero.alert > 0.0 {
+        // The kick of the shot wins over walking for a moment.
+        if moving < 0.3 && hero.reload > RELOAD_TIME - 0.3 { return puppet.play("2H_Ranged_Shoot", 0.03, 1.6) }
+        if moving < 0.3 { return puppet.play("2H_Ranged_Aiming", 0.15, 1.0) }
+        let legs = if hero.ahead.abs() >= hero.aside.abs() {
+            if hero.ahead > 0.0 { "Aim_Walking_A" } else { "Aim_Walking_Backwards" }
+        } else if hero.aside > 0.0 { "Aim_Running_Strafe_Right" } else { "Aim_Running_Strafe_Left" }
+        return puppet.play(legs, 0.15, if moving > 3.0 { 1.7 } else { 1.0 })
+    }
+    if moving < 0.3 { return puppet.play(if game.phase == Phase.Won { "Cheer" } else { "Idle" }, 0.2, 1.0) }
+    if moving > 5.5 { puppet.play("Running_B", 0.15, 1.25) } else { puppet.play("Running_A", 0.15, 1.0) }
+}
+
+fn Puppet.act_skeleton(mut puppet: Puppet, one: Skeleton) needs { godot.Engine } {
+    let at = one.at
+    // The dead lie there for a while, then sink into the floor.
+    if one.mood == Mood.Dead {
+        if one.clock > 6.0 { return puppet.body.set_visible(false) }
+        if one.clock > 4.0 { at.y = (4.0 - one.clock) * 0.5 }
+    }
+    puppet.place(at, one.face)
+    let begins = one.clock < 0.02
+    match one.mood {
+        .Rising => puppet.play("Spawn_Ground_Skeletons", 0.0, 3.56 / RISE_TIME)
+        .Dead => puppet.play("Death_A", 0.08, 1.0)
+        .Reeling => {
+            // A second hit must be seen too, so start again.
+            if begins { puppet.replay("Hit_A", 0.05, 1.4) } else { puppet.play("Hit_A", 0.05, 1.4) }
+        }
+        .Striking => {
+            match one.kind {
+                .Minion => puppet.play("1H_Melee_Attack_Chop", 0.1, 1.0)
+                .Runner => puppet.play("1H_Melee_Attack_Slice_Diagonal", 0.1, 1.2)
+                .Warrior => puppet.play("2H_Melee_Attack_Chop", 0.1, 1.0)
+            }
+        }
+        .Chasing => {
+            match one.kind {
+                .Minion => puppet.play("Walking_D_Skeletons", 0.2, 1.3)
+                .Runner => puppet.play("Running_A", 0.2, 1.0)
+                .Warrior => puppet.play("Walking_A", 0.2, 1.1)
+            }
+        }
+    }
+}
+
+fn Crypt.restart(mut crypt: Crypt) needs { godot.Engine } {
+    let old: Vec<Puppet> = []
+    for stage in mut crypt.stage {
+        old = std.mem.take(mut stage.skeletons)
+        stage.hero.playing = ""
+    }
+    godot.lend(mut crypt) { =>
+        for puppet in old { puppet.body.as_node().queue_free() }
+    }
+    crypt.game = Game.new()
+}
+
+priv fn phase_number(phase: Phase) -> i64 {
+    match phase {
+        .Rest => 0
+        .Fight => 1
+        .Won => 2
+        .Lost => 3
+    }
+}
+
+fn describe_crypt(mut library: godot.Library) needs { godot.Engine } {
+    library.class("Crypt", "Node3D", Crypt.new) { class =>
+        class.key(CRYPT)
+        godot.Node.on_ready(mut class, Crypt.ready)
+        godot.Node.on_process(mut class, Crypt.process)
+        godot.Node.on_unhandled_input(mut class, Crypt.input)
+        class.property("autopilot", { o => o.autopilot }, { o, v => o.autopilot = v })
+        class.property("playing", { o => o.playing }, { o, v => o.playing = v })
+        class.property_hinted("sensitivity", godot.PROPERTY_HINT_RANGE, "0.0005,0.01,0.0001", { o => o.sensitivity }, { o, v => o.sensitivity = v })
+        class.read_only_property("health", { o => o.game.hero.health })
+        class.read_only_property("wave", { o => o.game.wave })
+        class.read_only_property("left", { o => o.game.left() })
+        class.read_only_property("kills", { o => o.game.kills })
+        class.read_only_property("headshots", { o => o.game.heads })
+        class.read_only_property("shots", { o => o.game.shots })
+        class.read_only_property("zoom", { o => o.game.rig.zoom })
+        class.read_only_property("reload", { o => o.game.hero.reload / RELOAD_TIME })
+        class.read_only_property("phase", { o => phase_number(o.game.phase) })
+        class.read_only_property("hero_position", { o => to_godot(o.game.hero.at) })
+        class.method0("restart", Crypt.restart)
+        class.signal("happened") { signal =>
+            signal.argument<str>("what")
+            signal.argument<godot.Vector3>("at")
+            signal.argument<i64>("amount")
+        }
+    }
+}
+
+/// The entry point named in `project/crypt.gdextension`.
+@export("godot_blood_init")
+pub fn init(get_proc_address: u64, handle: u64, initialization: u64) -> u8 needs { godot.Engine } {
+    godot.run(get_proc_address, handle, initialization) { library => describe_crypt(mut library) }
+}

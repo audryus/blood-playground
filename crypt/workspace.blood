@@ -1,0 +1,5 @@
+/// Our package (`game`) plus the two godot-blood packages it needs, cloned into `vendor/` by
+/// `make vendor` (path deps must be workspace members).
+Workspace {
+    members: ["game", "vendor/godot-blood/godot", "vendor/godot-blood/classes"]
+}

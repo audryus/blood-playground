@@ -1,0 +1,13 @@
+/// A small third-person game in Blood, shown by Godot 4 through the godot-blood binding.
+///
+/// Everything except `node.blood` is plain Blood with no engine calls, so `blood test` covers it.
+/// `node.blood` is the Godot side: it reads the keys, steps the game and moves the models.
+Package {
+    name: "crypt"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "godot", source: .Path { path: "../vendor/godot-blood/godot" }, allow_ffi: true }
+        Dep { name: "godot_classes", source: .Path { path: "../vendor/godot-blood/classes" }, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["godot_blood_init"] }
+}

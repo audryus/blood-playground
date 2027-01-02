@@ -1,0 +1,170 @@
+namespace crypt
+
+/// The crypt is a square room. Its inner walls stand at -HALF and +HALF on x and z.
+pub const HALF: f64 = 14.0
+pub const WALL_TOP: f64 = 4.0
+
+/// One model from `project/assets/dungeon/`, and the box that blocks it. `top` 0 means "no box".
+pub struct Prop {
+    pub model: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// Quarter turns around y.
+    pub turns: i64
+    pub half_x: f64
+    pub half_z: f64
+    pub top: f64
+}
+
+priv fn decor(model: str, x: f64, y: f64, z: f64, turns: i64) -> Prop {
+    Prop { model: model.clone(), x, y, z, turns, half_x: 0.0, half_z: 0.0, top: 0.0 }
+}
+
+/// `half_x` and `half_z` are for the model before it turns.
+priv fn block(model: str, x: f64, z: f64, turns: i64, half_x: f64, half_z: f64, top: f64) -> Prop {
+    if turns % 2 == 0 { return Prop { model: model.clone(), x, y: 0.0, z, turns, half_x, half_z, top } }
+    Prop { model: model.clone(), x, y: 0.0, z, turns, half_x: half_z, half_z: half_x, top }
+}
+
+/// Everything that stands in the room or hangs on its walls. The floor comes too.
+pub fn props() -> Vec<Prop> {
+    let all: Vec<Prop> = []
+    for i in 0..7 {
+        for j in 0..7 {
+            let tile = if (i * 3 + j * 5) % 7 == 3 { "floor_tile_large_rocks" } else { "floor_tile_large" }
+            all.push(decor(tile, i.to_f64() * 4.0 - 12.0, -0.05, j.to_f64() * 4.0 - 12.0, ((i + j) % 4).to_i64()))
+        }
+        let at = i.to_f64() * 4.0 - 12.0
+        let wall = if i % 3 == 1 { "wall_cracked" } else { "wall" }
+        let edge = HALF + 0.5
+        all.push(decor(wall, at, 0.0, -edge, 0))
+        all.push(decor(wall, edge, 0.0, at, 3))
+        all.push(decor(wall, at, 0.0, edge, 2))
+        all.push(decor(wall, -edge, 0.0, at, 1))
+    }
+    // One more wall past each corner, or else the sky shows through a thin gap.
+    for side in [-16.0f64, 16.0] {
+        all.push(decor("wall", side, 0.0, -HALF - 0.5, 0))
+        all.push(decor("wall", side, 0.0, HALF + 0.5, 2))
+    }
+    // Torches and banners. `turns` makes them look into the room.
+    for spot in [-8.0f64, 8.0] {
+        all.push(decor("torch_mounted", spot, 1.9, -HALF, 0))
+        all.push(decor("torch_mounted", spot, 1.9, HALF, 2))
+        all.push(decor("torch_mounted", HALF, 1.9, spot, 3))
+        all.push(decor("torch_mounted", -HALF, 1.9, spot, 1))
+    }
+    for spot in [-4.0f64, 4.0] {
+        all.push(decor("banner_patternA_red", spot, 0.0, -HALF - 0.3, 0))
+        all.push(decor("banner_patternA_red", spot, 0.0, HALF + 0.3, 2))
+    }
+    all.push(decor("banner_shield_red", HALF + 0.3, 0.0, 0.0, 3))
+    all.push(decor("banner_shield_red", -HALF - 0.3, 0.0, 0.0, 1))
+    // Cover.
+    for x in [-6.0f64, 6.0] {
+        for z in [-6.0f64, 6.0] {
+            all.push(block("pillar_decorated", x, z, 0, 1.12, 0.85, 4.0))
+        }
+    }
+    all.push(block("crates_stacked", 0.5, -9.0, 0, 1.1, 1.1, 2.1))
+    all.push(block("barrel_large", -11.5, 1.5, 0, 0.9, 0.9, 2.0))
+    all.push(block("barrel_small_stack", -11.8, -1.0, 1, 0.95, 0.5, 1.7))
+    all.push(block("box_stacked", 11.6, -11.6, 3, 1.75, 1.8, 3.3))
+    all.push(block("column", 0.0, 0.0, 0, 0.4, 0.4, 1.4))
+    all.push(block("crates_stacked", 10.5, 2.0, 1, 1.1, 1.1, 2.1))
+    all.push(block("barrel_large", -2.0, 9.5, 0, 0.9, 0.9, 2.0))
+    all
+}
+
+/// The boxes that stop feet, bolts and the camera.
+pub fn solids(props: Vec<Prop>) -> Vec<Solid> {
+    let boxes: Vec<Solid> = []
+    for prop in props {
+        if prop.top > 0.0 { boxes.push(Solid.around(prop.x, prop.z, prop.half_x, prop.half_z, prop.top)) }
+    }
+    boxes
+}
+
+/// Where skeletons climb out of the floor.
+pub fn graves() -> Vec<Vec3> {
+    [
+        vec3(-12.0, 0.0, -12.0), vec3(12.0, 0.0, 12.0), vec3(-12.0, 0.0, 12.0), vec3(12.0, 0.0, -6.0),
+        vec3(0.0, 0.0, -12.5), vec3(0.0, 0.0, 12.5), vec3(-12.0, 0.0, 5.5), vec3(12.5, 0.0, 6.0),
+    ]
+}
+
+/// Put a circle back inside the walls and outside every box.
+pub fn settle(boxes: Vec<Solid>, at: Vec3, radius: f64) -> Vec3 {
+    let p = at
+    for box in boxes { p = box.push_out(p, radius) }
+    let edge = HALF - radius
+    vec3(std.f64.clamp(p.x, -edge, edge), p.y, std.f64.clamp(p.z, -edge, edge))
+}
+
+/// How far a ray flies before it meets a box (grown by `margin`), a wall or the floor.
+pub fn ray_level(boxes: Vec<Solid>, from: Vec3, dir: Vec3, reach: f64, margin: f64) -> f64 {
+    let best = reach
+    for box in boxes { best = box.grow(margin).ray(from, dir, best) }
+    let edge = HALF - margin
+    if dir.x > 0.0 { best = std.f64.min(best, std.f64.max((edge - from.x) / dir.x, 0.0)) }
+    if dir.x < 0.0 { best = std.f64.min(best, std.f64.max((-edge - from.x) / dir.x, 0.0)) }
+    if dir.z > 0.0 { best = std.f64.min(best, std.f64.max((edge - from.z) / dir.z, 0.0)) }
+    if dir.z < 0.0 { best = std.f64.min(best, std.f64.max((-edge - from.z) / dir.z, 0.0)) }
+    if dir.y < 0.0 { best = std.f64.min(best, std.f64.max((margin - from.y) / dir.y, 0.0)) }
+    best
+}
+
+/// The next point to walk to on the way from `from` to `goal`: the goal itself when nothing is in
+/// the way, or else the best corner of the box in the way.
+pub fn next_step(boxes: Vec<Solid>, from: Vec3, goal: Vec3, radius: f64) -> Vec3 {
+    let way = vec3(goal.x - from.x, 0.0, goal.z - from.z)
+    let far = way.length()
+    if far < 0.01 { return goal }
+    let eye = vec3(from.x, 0.1, from.z)
+    let nearest = far
+    let found: Option<Solid> = .None
+    for box in boxes {
+        let d = box.grow(radius * 0.9).ray(eye, way.unit(), far)
+        if d < nearest {
+            nearest = d
+            found = .Some(box)
+        }
+    }
+    let .Some(wall) = found else { return goal }
+    let core = wall.grow(radius * 0.9)
+    let corners = corners_of(wall.grow(radius + 0.15))
+    let best = goal
+    let least = BLOCKED
+    for corner in corners {
+        // Skip a corner we stand on already, and one that is inside the room's wall.
+        let edge = HALF - radius
+        if flat_distance(from, corner) < 0.2 || corner.x.abs() > edge || corner.z.abs() > edge { continue }
+        // From the corner it is straight to the goal, or past one more corner.
+        let rest = walk(core, corner, goal)
+        for second in corners {
+            rest = std.f64.min(rest, walk(core, corner, second) + walk(core, second, goal))
+        }
+        let cost = walk(core, from, corner) + rest
+        if cost < least {
+            least = cost
+            best = corner
+        }
+    }
+    best
+}
+
+/// Longer than any way through the room.
+priv const BLOCKED: f64 = 100000.0
+
+/// The length of the straight way between two points, or BLOCKED when the box is in between.
+priv fn walk(box: Solid, from: Vec3, to: Vec3) -> f64 {
+    let far = flat_distance(from, to)
+    if far < 0.001 { return 0.0 }
+    let way = vec3(to.x - from.x, 0.0, to.z - from.z).unit()
+    if box.ray(vec3(from.x, 0.1, from.z), way, far) < far { BLOCKED } else { far }
+}
+
+priv fn corners_of(box: Solid) -> Vec<Vec3> {
+    [vec3(box.x0, 0.0, box.z0), vec3(box.x0, 0.0, box.z1), vec3(box.x1, 0.0, box.z0), vec3(box.x1, 0.0, box.z1)]
+}

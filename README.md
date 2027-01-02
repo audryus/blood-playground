@@ -22,6 +22,7 @@ its own project. Nothing here is production code.
 | [`pg-tx/`](pg-tx) | A small bank over HTTP on Postgres: a connection pool, and one transaction per request that commits or rolls back | A failed transfer undoes its first statements; leaking a connection does not compile |
 | [`godot-poc/`](godot-poc) | A Godot 4 node written in Blood with [godot-blood](https://github.com/rayonx/godot-blood): moons drawn by Blood, Inspector properties, a `lap` signal for a GDScript HUD | The maths is tested without Godot; a headless Godot run checks the rest |
 | [`bloodlathe/`](bloodlathe) | A try of [bloodlathe](https://github.com/Sstobo/bloodlathe): one picture in, a 3D character with bones and moves out, all in Blood | The pipeline runs here; the drawings are made by hand on Linux |
+| [`crypt/`](crypt) | A small 3D game with an over-the-shoulder camera, in Blood on Godot 4: a rogue with a crossbow against five waves of skeletons | The rules, the camera and a bot that wins the game are plain Blood, tested without Godot |
 
 The numbers come from one machine (Ryzen 5 8500G, RX 9070 XT, Linux 7.3, Hyprland), on
 2026-12-25. The benchmark READMEs give the method and the full tables, and `ui-bench`,
@@ -46,11 +47,12 @@ blood test         # run its tests
 blood check        # type-check without running
 ```
 
-`iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/`, the three `web-*` projects, `pg-tx/` and `godot-poc/` also have a Makefile (`make run`, `make test`, `make build`).
+`iouring/`, `uringtcp/`, `todo-tui/`, `life-wasm/`, `concurrency/`, the three `web-*` projects, `pg-tx/`, `godot-poc/` and `crypt/` also have a Makefile (`make run`, `make test`, `make build`).
 The `web-*` projects pin blood-web to one commit. The benchmarks were measured on 0.0.23; their READMEs say so.
 `life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`), and `web-react/` also needs Node and npm.
 `pg-tx/` needs a Postgres to talk to: set `DATABASE_URL` (see its `.env.example`).
 `godot-poc/` needs Godot 4.7.x, and `make vendor` once to fetch the binding.
+`crypt/` needs Blood 0.0.30 and Godot 4.7.x; its first `make run` downloads the binding and about 19 MB of models and sounds.
 `bloodlathe/` needs Node 22+, an image maker for the drawings, and `make setup` once.
 The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood

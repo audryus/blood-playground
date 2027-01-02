@@ -1,0 +1,52 @@
+namespace crypt
+
+/// A simple player made of code. The tests use it to prove that the game can be won, and the
+/// `autopilot` property uses it to show the game without hands on the keys.
+pub fn bot(game: Game, dt: f64) -> Input {
+    let input = Input {}
+    let here = game.hero.at
+    let near = 1000.0
+    let target: Option<Skeleton> = .None
+    for one in game.skeletons {
+        if one.mood is .Dead | .Rising { continue }
+        let d = flat_distance(one.at, here)
+        if d < near {
+            near = d
+            target = .Some(one)
+        }
+    }
+    let .Some(foe) = target else {
+        // Nobody to fight: fetch a potion, or go back to the middle.
+        let goal = vec3(0.0, 0.0, 4.0)
+        for potion in game.potions {
+            if potion.there && game.hero.health < HERO_HEALTH { goal = potion.at }
+        }
+        if flat_distance(goal, here) > 0.6 { steer(game, mut input, next_step(game.boxes, here, goal, 0.6).sub(here)) }
+        return input
+    }
+    // Turn the camera so that the middle of the picture is on the chest.
+    let shot = game.shot()
+    let want = foe.at.add(vec3(0.0, 1.2, 0.0)).sub(shot.eye)
+    let yaw = std.f64.atan2(-want.x, -want.z)
+    let pitch = std.f64.atan2(want.y, std.f64.hypot(want.x, want.z))
+    input.turn = turn_toward(game.rig.yaw, yaw, 6.0 * dt) - game.rig.yaw
+    input.tilt = std.f64.clamp(pitch - game.rig.pitch, -4.0 * dt, 4.0 * dt)
+    input.aim = near > 5.0
+    let hit = game.aim_point()
+    input.fire = flat_distance(hit, foe.at) < 0.8
+    // Walk back from a skeleton that is close, and circle a little.
+    let away = vec3(here.x - foe.at.x, 0.0, here.z - foe.at.z).unit()
+    if near < 7.0 {
+        let middle = vec3(-here.x, 0.0, -here.z).times(0.07)
+        steer(game, mut input, away.add(vec3(away.z, 0.0, -away.x).times(0.8)).add(middle))
+    }
+    input.roll = near < 2.0 && foe.mood == Mood.Striking && foe.clock > 0.15
+    input
+}
+
+/// Turn a direction in the room into the two walking keys.
+priv fn steer(game: Game, mut input: Input, way: Vec3) {
+    let dir = way.unit()
+    input.forward = dir.dot(look_dir(game.rig.yaw, 0.0))
+    input.strafe = dir.dot(right_dir(game.rig.yaw))
+}

@@ -1,0 +1,70 @@
+namespace crypt
+
+/// The over-the-shoulder camera. `side` and `zoom` move smoothly toward what the player asked for.
+@derive(Copy)
+pub struct Rig {
+    pub yaw: f64
+    pub pitch: f64
+    /// 1 = over the right shoulder, -1 = over the left one.
+    pub side: f64
+    pub wants_side: f64
+    /// 0 = normal view, 1 = aiming.
+    pub zoom: f64
+    /// How far the camera is behind the shoulder now. Walls make it shorter.
+    pub back: f64
+}
+
+pub const PITCH_UP: f64 = 0.9
+pub const PITCH_DOWN: f64 = -0.95
+/// The camera turns around this height above the hero's feet.
+pub const PIVOT_HEIGHT: f64 = 2.0
+/// The camera stays this far from walls, so that it never looks inside one.
+priv const LENS: f64 = 0.25
+
+/// What the engine needs to place its camera.
+@derive(Copy)
+pub struct Shot {
+    pub eye: Vec3
+    pub dir: Vec3
+    /// Vertical field of view in degrees.
+    pub fov: f64
+}
+
+pub fn Rig.new(yaw: f64) -> Rig {
+    Rig { yaw, pitch: -0.12, side: 1.0, wants_side: 1.0, zoom: 0.0, back: 3.9 }
+}
+
+pub fn Rig.look(mut rig: Rig, yaw: f64, pitch: f64) {
+    rig.yaw = std.f64.rem_euclid(rig.yaw + yaw, std.f64.TAU)
+    rig.pitch = std.f64.clamp(rig.pitch + pitch, PITCH_DOWN, PITCH_UP)
+}
+
+/// Move `from` toward `to`; after `1 / rate` seconds about a third of the way is left.
+pub fn ease(from: f64, to: f64, rate: f64, dt: f64) -> f64 { to + (from - to) * std.f64.exp(-rate * dt) }
+
+/// The point beside the head that the camera looks past.
+priv fn Rig.shoulder(rig: Rig, feet: Vec3, boxes: Vec<Solid>) -> Vec3 {
+    let pivot = feet.add(vec3(0.0, PIVOT_HEIGHT, 0.0))
+    let out = std.f64.lerp(1.05, 0.95, rig.zoom) * rig.side
+    let dir = right_dir(rig.yaw).times(if out < 0.0 { -1.0 } else { 1.0 })
+    pivot.add(dir.times(ray_level(boxes, pivot, dir, out.abs(), LENS)))
+}
+
+pub fn Rig.step(mut rig: Rig, dt: f64, aiming: bool, feet: Vec3, boxes: Vec<Solid>) {
+    rig.zoom = ease(rig.zoom, if aiming { 1.0 } else { 0.0 }, 14.0, dt)
+    rig.side = ease(rig.side, rig.wants_side, 10.0, dt)
+    let wanted = std.f64.lerp(3.9, 2.7, rig.zoom)
+    let behind = look_dir(rig.yaw, rig.pitch).times(-1.0)
+    let room = ray_level(boxes, rig.shoulder(feet, boxes), behind, wanted, LENS)
+    // Come closer at once, so a wall never hides the hero. Go back slowly.
+    rig.back = if room < rig.back { room } else { ease(rig.back, room, 7.0, dt) }
+}
+
+pub fn Rig.shot(rig: Rig, feet: Vec3, boxes: Vec<Solid>) -> Shot {
+    let dir = look_dir(rig.yaw, rig.pitch)
+    Shot {
+        eye: rig.shoulder(feet, boxes).add(dir.times(-rig.back))
+        dir
+        fov: std.f64.lerp(62.0, 44.0, rig.zoom)
+    }
+}

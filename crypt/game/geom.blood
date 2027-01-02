@@ -1,0 +1,126 @@
+namespace crypt
+
+/// A point or direction, in metres. Same axes as Godot: y is up, and yaw 0 looks along -z.
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+pub fn Vec3.times(a: Vec3, k: f64) -> Vec3 { vec3(a.x * k, a.y * k, a.z * k) }
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.length(a: Vec3) -> f64 { a.dot(a).sqrt() }
+
+/// The same direction with length 1. A zero vector stays zero.
+pub fn Vec3.unit(a: Vec3) -> Vec3 {
+    let n = a.length()
+    if n < 0.000001 { a } else { a.times(1.0 / n) }
+}
+
+/// Distance on the floor: height is ignored.
+pub fn flat_distance(a: Vec3, b: Vec3) -> f64 { std.f64.hypot(a.x - b.x, a.z - b.z) }
+
+/// The direction a camera with this yaw and pitch looks at. Positive pitch looks up.
+pub fn look_dir(yaw: f64, pitch: f64) -> Vec3 {
+    vec3(-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos())
+}
+
+/// The direction to the right of `yaw`, on the floor.
+pub fn right_dir(yaw: f64) -> Vec3 { vec3(yaw.cos(), 0.0, -yaw.sin()) }
+
+/// The turn around y that makes a model point along `dir`. The models look along +z.
+pub fn facing(dir: Vec3) -> f64 { std.f64.atan2(dir.x, dir.z) }
+
+/// Turn from `from` toward `to` by at most `most` radians, the short way round.
+pub fn turn_toward(from: f64, to: f64, most: f64) -> f64 {
+    let gap = std.f64.rem_euclid(to - from + std.f64.PI, std.f64.TAU) - std.f64.PI
+    from + std.f64.clamp(gap, -most, most)
+}
+
+/// A solid box that stands on the floor.
+@derive(Copy)
+pub struct Solid {
+    pub x0: f64
+    pub x1: f64
+    pub z0: f64
+    pub z1: f64
+    pub top: f64
+}
+
+pub fn Solid.around(x: f64, z: f64, half_x: f64, half_z: f64, top: f64) -> Solid {
+    Solid { x0: x - half_x, x1: x + half_x, z0: z - half_z, z1: z + half_z, top }
+}
+
+/// The same box, `by` metres bigger on every side.
+pub fn Solid.grow(box: Solid, by: f64) -> Solid {
+    Solid { x0: box.x0 - by, x1: box.x1 + by, z0: box.z0 - by, z1: box.z1 + by, top: box.top + by }
+}
+
+/// Where a ray is inside the range `lo..hi` on one axis: (enters at, leaves at).
+priv fn slab(from: f64, dir: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if dir.abs() < 0.0000001 {
+        if from > lo && from < hi { return (-1000000.0, 1000000.0) }
+        return (1000000.0, -1000000.0)
+    }
+    let a = (lo - from) / dir
+    let b = (hi - from) / dir
+    (std.f64.min(a, b), std.f64.max(a, b))
+}
+
+/// How far a ray flies before it meets the box, or `reach` when it does not.
+/// `dir` has length 1. A ray that starts inside answers 0.
+pub fn Solid.ray(box: Solid, from: Vec3, dir: Vec3, reach: f64) -> f64 {
+    let (ax, bx) = slab(from.x, dir.x, box.x0, box.x1)
+    let (ay, by) = slab(from.y, dir.y, -1.0, box.top)
+    let (az, bz) = slab(from.z, dir.z, box.z0, box.z1)
+    let enter = std.f64.max(ax, std.f64.max(ay, az))
+    let leave = std.f64.min(bx, std.f64.min(by, bz))
+    if enter >= leave || leave <= 0.0 || enter >= reach { return reach }
+    std.f64.max(enter, 0.0)
+}
+
+/// How far a ray flies before it meets a ball, or `reach` when it does not.
+pub fn ray_ball(from: Vec3, dir: Vec3, centre: Vec3, radius: f64, reach: f64) -> f64 {
+    let to = centre.sub(from)
+    let along = to.dot(dir)
+    let miss = to.dot(to) - along * along
+    let room = radius * radius - miss
+    if room <= 0.0 { return reach }
+    let enter = along - room.sqrt()
+    let leave = along + room.sqrt()
+    if leave <= 0.0 || enter >= reach { return reach }
+    std.f64.max(enter, 0.0)
+}
+
+/// Push a circle on the floor out of the box, by the shortest way.
+pub fn Solid.push_out(box: Solid, at: Vec3, radius: f64) -> Vec3 {
+    let near_x = std.f64.clamp(at.x, box.x0, box.x1)
+    let near_z = std.f64.clamp(at.z, box.z0, box.z1)
+    let dx = at.x - near_x
+    let dz = at.z - near_z
+    let gap = std.f64.hypot(dx, dz)
+    if gap >= radius { return at }
+    if gap > 0.000001 {
+        let k = radius / gap
+        return vec3(near_x + dx * k, at.y, near_z + dz * k)
+    }
+    // The centre is inside the box: leave through the nearest side.
+    let left = at.x - box.x0
+    let right = box.x1 - at.x
+    let back = at.z - box.z0
+    let front = box.z1 - at.z
+    let least = std.f64.min(std.f64.min(left, right), std.f64.min(back, front))
+    if least == left { return vec3(box.x0 - radius, at.y, at.z) }
+    if least == right { return vec3(box.x1 + radius, at.y, at.z) }
+    if least == back { return vec3(at.x, at.y, box.z0 - radius) }
+    vec3(at.x, at.y, box.z1 + radius)
+}

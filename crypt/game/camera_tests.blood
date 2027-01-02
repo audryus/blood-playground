@@ -1,0 +1,53 @@
+namespace crypt
+
+fn settle_rig(mut rig: Rig, aim: bool, feet: Vec3, boxes: Vec<Solid>) {
+    for _ in 0..240 { rig.step(1.0 / 60.0, aim, feet, boxes) }
+}
+
+test "the camera is behind the hero, over the right shoulder" {
+    let rig = Rig.new(0.0)
+    let empty: Vec<Solid> = []
+    settle_rig(mut rig, false, vec3(0.0, 0.0, 0.0), empty)
+    let shot = rig.shot(vec3(0.0, 0.0, 0.0), empty)
+    assert shot.eye.x > 0.5
+    assert shot.eye.z > 3.0
+    assert shot.dir.z < -0.9
+}
+
+test "aiming comes closer and zooms in" {
+    let rig = Rig.new(0.0)
+    let empty: Vec<Solid> = []
+    settle_rig(mut rig, true, vec3(0.0, 0.0, 0.0), empty)
+    let shot = rig.shot(vec3(0.0, 0.0, 0.0), empty)
+    assert shot.eye.z < 3.0
+    assert shot.fov < 45.0
+}
+
+test "the other shoulder mirrors the camera" {
+    let rig = Rig.new(0.0)
+    let empty: Vec<Solid> = []
+    rig.wants_side = -1.0
+    settle_rig(mut rig, false, vec3(0.0, 0.0, 0.0), empty)
+    assert rig.shot(vec3(0.0, 0.0, 0.0), empty).eye.x < -0.5
+}
+
+test "the camera never goes through a wall or into a box" (seed: u64, mut t: std.Tape) {
+    let boxes = solids(props())
+    let rig = Rig.new(t.pick(628).to_f64() / 100.0)
+    rig.pitch = t.pick(180).to_f64() / 100.0 - 0.9
+    let feet = settle(boxes, vec3(t.pick(27).to_f64() - 13.0, 0.0, t.pick(27).to_f64() - 13.0), HERO_RADIUS)
+    settle_rig(mut rig, seed % 2 == 0, feet, boxes)
+    let eye = rig.shot(feet, boxes).eye
+    assert eye.x.abs() < HALF && eye.z.abs() < HALF && eye.y > 0.0
+    for box in boxes {
+        assert !(eye.x > box.x0 && eye.x < box.x1 && eye.z > box.z0 && eye.z < box.z1 && eye.y < box.top)
+    }
+}
+
+test "looking up and down has limits" {
+    let rig = Rig.new(0.0)
+    rig.look(0.0, 9.0)
+    assert rig.pitch == PITCH_UP
+    rig.look(0.0, -9.0)
+    assert rig.pitch == PITCH_DOWN
+}
