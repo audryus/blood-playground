@@ -1,0 +1,11 @@
+/// The browser side of the game, compiled to WebAssembly. JavaScript sends the keys and gets back
+/// one picture of the game as JSON. No host imports and no capabilities, only its own exports.
+Package {
+    name: "crypt_web"
+    version: "0.2.0"
+    entry: "crypt_web.root"
+    deps: [Dep { name: "crypt", source: .Path { path: "../game" } }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["crypt_*"] }
+}

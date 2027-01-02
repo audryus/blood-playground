@@ -1,0 +1,12 @@
+/// The Godot side of the game, through the godot-blood binding: it reads the keys, steps
+/// `crypt.Game` and moves the models.
+Package {
+    name: "crypt_node"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "crypt", source: .Path { path: "../game" } }
+        Dep { name: "godot", source: .Path { path: "../vendor/godot-blood/godot" }, allow_ffi: true }
+        Dep { name: "godot_classes", source: .Path { path: "../vendor/godot-blood/classes" }, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["godot_blood_init"] }
+}

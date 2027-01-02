@@ -1,0 +1,203 @@
+namespace crypt_web
+
+/// The things that never change. The page asks for them once.
+@derive(std.Json)
+pub struct Setup {
+    props: Vec<PropView>
+    loops: Vec<str>
+    aim_legs: Vec<str>
+    aiming: str
+    upper: Vec<str>
+    hidden: Vec<str>
+    last_wave: i64
+}
+
+@derive(std.Json)
+pub struct PropView { model: str, x: f64, y: f64, z: f64, turns: i64 }
+
+@derive(std.Json, Copy)
+pub struct Point { x: f64, y: f64, z: f64 }
+
+/// A model that moves: where it is and what it plays.
+@derive(std.Json)
+pub struct ActorView {
+    model: str
+    weapon: str
+    at: Point
+    face: f64
+    seen: bool
+    act: str
+    blend: f64
+    speed: f64
+    again: bool
+}
+
+@derive(std.Json, Copy)
+pub struct BoltView { seen: bool, at: Point, dir: Point }
+
+@derive(std.Json, Copy)
+pub struct PotionView { there: bool, at: Point }
+
+@derive(std.Json)
+pub struct EventView { what: str, at: Point, amount: i64 }
+
+/// Everything the page needs to draw one picture.
+@derive(std.Json)
+pub struct Frame {
+    eye: Point
+    dir: Point
+    fov: f64
+    hero: ActorView
+    skeletons: Vec<ActorView>
+    bolts: Vec<BoltView>
+    potions: Vec<PotionView>
+    events: Vec<EventView>
+    health: i64
+    wave: i64
+    left: i64
+    kills: i64
+    headshots: i64
+    shots: i64
+    zoom: f64
+    /// 1 just after a shot, 0 when the crossbow is ready.
+    reload: f64
+    phase: i64
+}
+
+priv fn point(v: crypt.Vec3) -> Point { Point { x: v.x, y: v.y, z: v.z } }
+
+priv fn texts(all: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in all { out.push(one.clone()) }
+    out
+}
+
+priv fn actor(model: str, weapon: str, at: crypt.Vec3, face: f64, seen: bool, act: crypt.Act) -> ActorView {
+    ActorView {
+        model: model.clone()
+        weapon: weapon.clone()
+        at: point(at)
+        face
+        seen
+        act: act.name.clone()
+        blend: act.blend
+        speed: act.speed
+        again: act.again
+    }
+}
+
+pub fn setup() -> Setup {
+    let props: Vec<PropView> = []
+    for p in crypt.props() { props.push(PropView { model: p.model.clone(), x: p.x, y: p.y, z: p.z, turns: p.turns }) }
+    Setup {
+        props
+        loops: texts(crypt.LOOPS)
+        aim_legs: texts(crypt.AIM_LEGS)
+        aiming: crypt.AIMING.clone()
+        upper: texts(crypt.UPPER)
+        hidden: texts(crypt.HIDDEN)
+        last_wave: crypt.LAST_WAVE
+    }
+}
+
+pub fn frame(game: crypt.Game) -> Frame {
+    let shot = game.shot()
+    let skeletons: Vec<ActorView> = []
+    for one in game.skeletons {
+        skeletons.push(actor(one.kind.model(), one.kind.weapon(), one.spot(), one.face, one.seen(), one.act()))
+    }
+    let bolts: Vec<BoltView> = []
+    for bolt in game.bolts { bolts.push(BoltView { seen: bolt.flight != crypt.Flight.Free, at: point(bolt.at), dir: point(bolt.dir) }) }
+    let potions: Vec<PotionView> = []
+    for potion in game.potions { potions.push(PotionView { there: potion.there, at: point(potion.at) }) }
+    let events: Vec<EventView> = []
+    for event in game.events { events.push(EventView { what: event.what.clone(), at: point(event.at), amount: event.amount }) }
+    Frame {
+        eye: point(shot.eye)
+        dir: point(shot.dir)
+        fov: shot.fov
+        hero: actor("hero", "", game.hero.at, game.hero.face, true, game.hero_act())
+        skeletons
+        bolts
+        potions
+        events
+        health: game.hero.health
+        wave: game.wave
+        left: game.left()
+        kills: game.kills
+        headshots: game.heads
+        shots: game.shots
+        zoom: game.rig.zoom
+        reload: game.hero.reload / crypt.RELOAD_TIME
+        phase: game.phase.number()
+    }
+}
+
+// `keys` in `crypt_step`: one bit for each thing that is on or off.
+pub const SPRINT: u32 = 1
+pub const AIM: u32 = 2
+pub const FIRE: u32 = 4
+pub const ROLL: u32 = 8
+pub const SWAP: u32 = 16
+/// The bot plays; the other keys do nothing.
+pub const BOT: u32 = 32
+
+pub fn input_of(turn: f64, tilt: f64, strafe: f64, forward: f64, keys: u32) -> crypt.Input {
+    crypt.Input {
+        turn, tilt, strafe, forward
+        sprint: keys & SPRINT != 0
+        aim: keys & AIM != 0
+        fire: keys & FIRE != 0
+        roll: keys & ROLL != 0
+        swap: keys & SWAP != 0
+    }
+}
+
+/// Copy `text` into `out` and return its length, or 0 when it does not fit.
+pub fn put(text: str, mut out: [u8]) -> u32 {
+    if text.len() > out.len() { return 0 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+
+// ---- What JavaScript calls ----
+
+/// A new game. The number stands for it in the other calls; 0 means "no memory".
+@export("crypt_new")
+pub fn crypt_new() -> u64 {
+    match std.hot.try_box_new(crypt.Game.new()) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+@export("crypt_drop")
+pub fn crypt_drop(handle: u64) -> bool { std.hot.try_box_drop<crypt.Game>(handle) }
+
+/// Writes the `Setup` as JSON and returns its length.
+@export("crypt_setup")
+pub fn crypt_setup(mut out: [u8]) -> u32 { put(std.json.encode(setup()), mut out) }
+
+/// Moves the game on by `dt` seconds, writes the new `Frame` as JSON and returns its length.
+@export("crypt_step")
+pub fn crypt_step(handle: u64, turn: f64, tilt: f64, strafe: f64, forward: f64, keys: u32, dt: f64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box_mut<crypt.Game, str>(handle) { game =>
+        let input = if keys & BOT != 0 { crypt.bot(game, dt) } else { input_of(turn, tilt, strafe, forward, keys) }
+        game.step(input, dt)
+        std.json.encode(frame(game))
+    }
+    put(text ?? "", mut out)
+}
+
+/// The build starts here: a wasm library keeps only what this function reaches.
+@export("crypt_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 1 {
+        let out: [u8; 1] = [0u8]
+        let game = crypt_new()
+        let _ = crypt_setup(mut out)
+        let _ = crypt_step(game, 0.0, 0.0, 0.0, 0.0, 0, 0.0, mut out)
+        let _ = crypt_drop(game)
+    }
+    flag
+}

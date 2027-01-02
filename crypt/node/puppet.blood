@@ -1,4 +1,4 @@
-namespace crypt
+namespace crypt_node
 
 /// A model with an animation player. It remembers what it plays, so that asking for the same
 /// animation again does not start it again.
@@ -7,12 +7,6 @@ pub struct Puppet {
     player: godot.AnimationPlayer
     playing: str
 }
-
-/// Animations that go round and round. All others stop on their last frame.
-priv const LOOPS: [str; 9] = ["Idle", "Idle_Combat", "Running_A", "Running_B", "Walking_A", "Walking_Backwards", "Running_Strafe_Left", "Running_Strafe_Right", "Walking_D_Skeletons"]
-
-/// The bones that hold the crossbow.
-priv const UPPER: [str; 13] = ["spine", "chest", "head", "upperarm.l", "lowerarm.l", "wrist.l", "hand.l", "handslot.l", "upperarm.r", "lowerarm.r", "wrist.r", "hand.r", "handslot.r"]
 
 /// Load a model and put it under `parent`.
 fn spawn_model(parent: godot.Node3D, path: str) -> godot.Node3D needs { godot.Engine } {
@@ -34,7 +28,7 @@ fn Puppet.new(parent: godot.Node3D, path: str) -> Puppet needs { godot.Engine } 
     let found = body.as_node().find_child("AnimationPlayer", true, false)
     let player = found.as_object().cast<godot.AnimationPlayer>() ?? missing_player(body, path)
     let mixer = player.as_animation_mixer()
-    for name in LOOPS {
+    for name in crypt.LOOPS {
         if mixer.has_animation(name) {
             let animation = mixer.get_animation(name)
             animation.set_loop_mode(godot.Animation.LOOP_LINEAR)
@@ -70,11 +64,11 @@ fn Puppet.arm(puppet: Puppet, path: str) needs { godot.Engine } {
 /// Make `Aim_<legs>`: the legs of one animation with the arms of the aiming one.
 fn Puppet.mix_aim(puppet: Puppet, legs: str) needs { godot.Engine } {
     let mixer = puppet.player.as_animation_mixer()
-    let aim = mixer.get_animation("2H_Ranged_Aiming")
+    let aim = mixer.get_animation(crypt.AIMING)
     let walk = mixer.get_animation(legs)
     let copy = walk.as_resource().duplicate()
     if copy.cast<godot.Animation>() is .Some(mixed) {
-        for bone in UPPER {
+        for bone in crypt.UPPER {
             let path = "Rig/Skeleton3D:$bone"
             for kind in [godot.Animation.TYPE_POSITION_3D, godot.Animation.TYPE_ROTATION_3D, godot.Animation.TYPE_SCALE_3D] {
                 let old = mixed.find_track(path, kind)
@@ -106,9 +100,13 @@ fn Puppet.replay(mut puppet: Puppet, name: str, blend: f64, speed: f64) needs { 
     puppet.player.play(name, blend, speed)
 }
 
-fn Puppet.place(puppet: Puppet, at: Vec3, face: f64) needs { godot.Engine } {
-    puppet.body.set_position(to_godot(at))
-    puppet.body.set_rotation(to_godot(vec3(0.0, face, 0.0)))
+fn Puppet.show(mut puppet: Puppet, act: crypt.Act) needs { godot.Engine } {
+    if act.again { puppet.replay(act.name, act.blend, act.speed) } else { puppet.play(act.name, act.blend, act.speed) }
 }
 
-fn to_godot(v: Vec3) -> godot.Vector3 { godot.Vector3 { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() } }
+fn Puppet.place(puppet: Puppet, at: crypt.Vec3, face: f64) needs { godot.Engine } {
+    puppet.body.set_position(to_godot(at))
+    puppet.body.set_rotation(to_godot(crypt.vec3(0.0, face, 0.0)))
+}
+
+fn to_godot(v: crypt.Vec3) -> godot.Vector3 { godot.Vector3 { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() } }

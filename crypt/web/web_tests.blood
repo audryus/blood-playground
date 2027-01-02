@@ -1,0 +1,25 @@
+namespace crypt_web
+
+test "the keys become an input" {
+    let input = input_of(0.1, -0.2, 1.0, -1.0, AIM | ROLL)
+    assert input.aim && input.roll
+    assert !input.fire && !input.sprint && !input.swap
+    assert input.turn == 0.1 && input.forward == -1.0
+}
+
+test "a frame goes to JSON and back" {
+    let game = crypt.Game.new()
+    for _ in 0..240 { game.step(crypt.Input { fire: true }, 1.0 / 60.0) }
+    let back = std.json.decode<Frame>(std.json.encode(frame(game)))?
+    assert back.wave == 1 && back.health == 100
+    assert back.shots == game.shots && back.shots > 0
+    assert back.skeletons.len() == game.skeletons.len()
+    assert back.hero.model == "hero"
+}
+
+test "text that does not fit is refused" {
+    let small: [u8; 2] = [0u8, 0u8]
+    assert put("abc", mut small) == 0
+    assert put("ab", mut small) == 2
+    assert small[1] == 'b'
+}
