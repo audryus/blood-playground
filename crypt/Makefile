@@ -2,6 +2,7 @@
 # make web          build the browser version, then serve it at http://localhost:8000
 # make demo         build, then watch the bot play
 # make test         Blood tests for the rules, the level and the camera - no Godot needed
+# make publish      test the browser version, then put it on GitHub Pages
 # make web-test     play a full game in the wasm file with Node, then on the page in a headless
 #                   browser (RULES CHECK PASS, PAGE CHECK PASS)
 # make godot-test   build, then press keys and play a full game in headless Godot (CHECK PASS)
@@ -29,7 +30,7 @@ IMPORT := project/.godot/crypt-imported
 WASM   := web/dist/crypt.wasm
 THREE  := web/vendor/three/three.module.js
 
-.PHONY: web web-build web-test vendor assets test build run demo godot-test shots edit check clean
+.PHONY: publish web web-build web-test vendor assets test build run demo godot-test shots edit check clean
 
 vendor: $(VENDOR)/.patched
 
@@ -82,6 +83,9 @@ web: web-build
 web-test: web-build
 	node web/rules_check.mjs
 	node web/page_check.mjs
+
+publish: web-test
+	sh web/publish.sh
 
 shots: build $(IMPORT)
 	@mkdir -p pictures

@@ -1,5 +1,6 @@
 // Opens the page in a headless browser, presses real keys and the mouse, then lets the bot play
 // to the end: `make web-test`. Needs a Chromium browser: BROWSER=brave, chromium, ...
+// SITE=https://.../ checks a published page instead of web/dist/.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -24,7 +25,7 @@ const server = createServer(async (ask, answer) => {
   } catch { answer.writeHead(404).end(); }
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
-const home = `http://127.0.0.1:${server.address().port}/`;
+const home = process.env.SITE || `http://127.0.0.1:${server.address().port}/`;
 
 const profile = await mkdtemp(join(tmpdir(), "crypt-check-"));
 const browser = spawn(process.env.BROWSER || "brave", [

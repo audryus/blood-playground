@@ -5,7 +5,7 @@ Five waves of skeletons come out of the ground. Godot 4 draws the game. The game
 written in [Blood](https://github.com/anomalyco/blood), with the
 [godot-blood](https://github.com/rayonx/godot-blood) binding.
 
-There is also a **browser version**: the same Blood code compiled to WebAssembly, and drawn by
+There is also a **browser version** ([play it here](https://audryus.github.io/blood-playground/crypt/)): the same Blood code compiled to WebAssembly, and drawn by
 [three.js](https://threejs.org).
 
 ![the rogue aims at a skeleton, in Godot](shot.jpg)
@@ -73,6 +73,7 @@ web/                   the browser side
   page/                the page: rules.js talks to the wasm, stage.js draws with three.js
   three.sh             downloads three.js and checks its hash
   dist.sh              puts the page, the models and three.js into web/dist/
+  publish.sh           puts web/dist/ on GitHub Pages
   rules_check.mjs      plays a game in the wasm with Node
   page_check.mjs       plays a game on the page in a headless browser
 ```
@@ -105,7 +106,8 @@ The bot gets the same result in the wasm file and in Godot at 60 steps a second:
 bolts in 92 s.
 
 `make web-build` fills `web/dist/` (about 21 MB). It is a plain folder of files, so any static web
-server can host it. Add `?demo` to the address to watch the bot, and `?demo&speed=8` to see it
+server can host it. `make publish` tests it and puts it on GitHub Pages, in the `gh-pages` branch.
+That branch always has one commit, so the repository does not grow. Add `?demo` to the address to watch the bot, and `?demo&speed=8` to see it
 play faster.
 
 ### No physics engine
