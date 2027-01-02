@@ -18,9 +18,17 @@ enum Phase { REST, FIGHT, WON, LOST }
 
 
 func _ready() -> void:
+	# Browsers get Godot's simpler renderer. It draws the moon stronger and the sky darker.
+	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+		$Moon.light_energy = 0.28
+		$World.environment.sky.sky_material.set_shader_parameter("gain", 5.0)
 	# `make demo`: the bot in bot.blood plays, and the mouse stays free.
 	if "--autopilot" in OS.get_cmdline_user_args():
 		crypt.autopilot = true
+	if OS.has_feature("web"):
+		var web: Node = preload("res://web.gd").new()
+		crypt.autopilot = web.option("demo") != "no"
+		add_child(web)
 	if crypt.autopilot or DisplayServer.get_name() == "headless":
 		return
 	# Start on the "Click to play" screen.
@@ -42,7 +50,9 @@ func _notification(what: int) -> void:
 func _input(event: InputEvent) -> void:
 	if event.is_action_pressed("ui_cancel"):
 		if get_tree().paused:
-			get_tree().quit()
+			# A page cannot close itself.
+			if not OS.has_feature("web"):
+				get_tree().quit()
 		elif not crypt.autopilot:
 			catch_mouse(false)
 	elif event is InputEventMouseButton and event.pressed and get_tree().paused:

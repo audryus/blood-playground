@@ -31,7 +31,8 @@ func _ready() -> void:
 	bar.draw.connect(_draw_bar)
 	pause.color = Color(0, 0, 0, 0.55)
 	pause.visible = false
-	_label(pause, "Crypt Watch\n\nClick to play    Esc to quit", 34, Control.PRESET_FULL_RECT)
+	var keys := "Click to play" if OS.has_feature("web") else "Click to play    Esc to quit"
+	_label(pause, "Crypt Watch\n\n" + keys, 34, Control.PRESET_FULL_RECT)
 	_setup(status, self, 24, Control.PRESET_TOP_WIDE)
 	status.offset_top = 22
 	_setup(big, self, 64, Control.PRESET_FULL_RECT)

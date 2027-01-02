@@ -52,7 +52,7 @@ The `web-*` projects pin blood-web to one commit. The benchmarks were measured o
 `life-wasm/` and the `web-*` projects need `wasm-ld` from LLVM 23 (Arch: `sudo pacman -S lld`), and `web-react/` also needs Node and npm.
 `pg-tx/` needs a Postgres to talk to: set `DATABASE_URL` (see its `.env.example`).
 `godot-poc/` needs Godot 4.7.x, and `make vendor` once to fetch the binding.
-`crypt/` needs Blood 0.0.30 and Godot 4.7.x; its first `make run` downloads the binding and about 19 MB of models and sounds. Its browser version (`make web`) needs `wasm-ld`, not Godot.
+`crypt/` needs Blood 0.0.30 and Godot 4.7.x; its first `make run` downloads the binding and about 19 MB of models and sounds. Its browser version (`make web`) needs `wasm-ld`, not Godot. `make godot-web` puts the Godot version in the browser, and downloads Emscripten (about 1 GB).
 `bloodlathe/` needs Node 22+, an image maker for the drawings, and `make setup` once.
 The two servers need Linux with io_uring allowed (some containers and seccomp profiles block it).
 `ui-bench/` needs wgpu-native and some desktop libraries, and `browser-bench/` needs Blood

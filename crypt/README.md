@@ -6,7 +6,8 @@ written in [Blood](https://github.com/anomalyco/blood), with the
 [godot-blood](https://github.com/rayonx/godot-blood) binding.
 
 There is also a **browser version** ([play it here](https://audryus.github.io/blood-playground/crypt/)): the same Blood code compiled to WebAssembly, and drawn by
-[three.js](https://threejs.org).
+[three.js](https://threejs.org). The Godot version runs in the browser too: see
+[Godot in the browser](#godot-in-the-browser).
 
 ![the rogue aims at a skeleton, in Godot](shot.jpg)
 ![the same game in a browser](shot-web.jpg)
@@ -18,6 +19,8 @@ make demo         # watch the bot play
 make test         # 31 Blood tests, no Godot and no browser needed
 make godot-test   # press keys and play a full game in headless Godot: prints CHECK PASS
 make web-test     # the same for the browser: RULES CHECK PASS, PAGE CHECK PASS
+make godot-web    # the Godot game itself in the browser (the first time: Emscripten, about 1 GB)
+make godot-web-test   # press keys and let the bot win on that page: PAGE CHECK PASS, two times
 make check        # blood check + blood lint
 make shots        # let the bot play in a window and save pictures
 make edit         # open the project in the Godot editor
@@ -76,6 +79,15 @@ web/                   the browser side
   publish.sh           puts web/dist/ on GitHub Pages
   rules_check.mjs      plays a game in the wasm with Node
   page_check.mjs       plays a game on the page in a headless browser
+  browser.mjs          starts that browser; both page checks use it
+godot-web/             the Godot game in the browser
+  cc.py                Blood's C compiler for this build: Emscripten's clang
+  ld.py                Blood's linker for this build: makes a "side module"
+  runtime.c            memory from Godot, and the first function that Godot calls
+  templates.py         downloads the one Godot web template that is needed
+  page_check.mjs       plays a game on that page
+project/web.gd         the address, the mouse and the page check, only in the browser
+project/export_presets.cfg   the web export
 ```
 
 ## How it works
@@ -110,6 +122,33 @@ server can host it. `make publish` tests it and puts it on GitHub Pages, in the 
 That branch always has one commit, so the repository does not grow. Add `?demo` to the address to watch the bot, and `?demo&speed=8` to see it
 play faster.
 
+### Godot in the browser
+
+Godot can export a game to the web: Godot itself becomes wasm, and draws with WebGL. Our library
+must then be wasm too, and Godot loads it while it runs. Emscripten calls such a file a *side
+module*. Blood 0.0.30 cannot make one: it only makes wasm files that work alone. But Blood lets us
+choose its C compiler (`BLOOD_CC`) and its wasm linker (`BLOOD_WASM_LD`), so two small scripts
+take their place:
+
+1. `cc.py` gives Blood's code to Emscripten's clang with `-fPIC`. It also changes Blood's
+   generated code in three places: memory comes from Godot, the first function gets another name,
+   and one address is written in a way that a side module allows.
+2. `ld.py` links the objects with `emcc -sSIDE_MODULE`. The result is `libcrypt.wasm`.
+3. Godot exports the project with its `dlink_nothreads` template. "No threads" means that any
+   static web server is enough, with no special headers.
+
+`game/` and `node/` have no change at all. The HUD, sounds and bursts of the Godot project also
+work as they are. Add `?demo` to the address to watch the bot, or `?demo&speed=3` for a faster bot.
+
+| | Godot (`make godot-web`) | three.js (`make web`) |
+|---|---|---|
+| All files | 57 MB | 22 MB |
+| All files with gzip | 20 MB | 7 MB |
+| The Blood part | 130 KB | 135 KB |
+| Drawing code of our own | none | `web/page/` |
+| Tools to build it | Emscripten, about 1 GB | `wasm-ld` |
+| Depends on | details inside Blood's compiler | normal Blood |
+
 ### No physics engine
 
 Godot's own physics is not used. The level is a list of boxes, and `geom.blood` has the few
@@ -136,22 +175,36 @@ functions it needs. This is why the tests run without Godot.
 - **Mixing animations in three.js.** When the weights do not add up to 1, the model shows a bit of
   its T-pose. `puppet.js` always makes them add up to 1.
 - **Lights.** The light numbers of Godot times PI give nearly the same picture in three.js.
+- **wasm checks the types of every call.** Blood has 64-bit numbers for pointers, and Godot has
+  32-bit pointers on the web. On a PC nobody sees a difference. In wasm, Godot stopped with
+  "function signature mismatch". A C function with the right types now stands between them.
+- **Two owners of one memory.** Blood's wasm runtime thinks that the whole memory is its own. Inside
+  Godot it must ask Godot, with blocks aligned to 16 bytes. Emscripten promises only 8.
+- **godot-blood thought that a pointer has 8 bytes.** `patch-binding.sh` now uses `sizeof(void *)`
+  for the sizes of Godot's strings and arrays. Nothing changes on a PC.
+- **The browser takes Esc.** The game never sees that key: the mouse is just free again. So `web.gd`
+  looks at the mouse, and pauses the game.
+- **Godot has a simpler renderer for browsers.** The moon was stronger there and the sky nearly
+  black. `main.gd` changes two numbers for it.
 - **Which Clang?** Lean brings its own `clang`, without the C headers. If it is first on the
   `PATH`, the build says `stddef.h` not found. Set `BLOOD_CC=/usr/bin/clang`.
 
 ## Limits
 
-- **Godot itself does not run in the browser here.** godot-blood does not build for the web, so the
-  browser version has its own drawing code. The HUD, sounds and bursts are written twice.
-- The browser version needs a keyboard and a mouse. It was tried only in Brave. Old versions of
-  Safari cannot play `.ogg` sounds; the game should then run without them.
-- The Godot version is for Linux only as it is: the `.gdextension` file names only a `.so`.
+- **The Godot web build is an experiment.** Blood and godot-blood do not support it. `cc.py` changes
+  Blood's generated code, so a new Blood version can break it. It then stops with a message.
+- The three.js version has its own drawing code. The HUD, sounds and bursts are written twice.
+- If Blood code traps in the Godot web build, the whole page stops, with no message from Blood.
+- Both browser versions need a keyboard and a mouse. They were tried only in Brave. Old
+  versions of Safari cannot play `.ogg` sounds; the three.js version should then run without them.
+- On a PC, the Godot version is for Linux only: the `.gdextension` file names only a `.so` and the
+  web file.
 - The level is flat, and the skeletons only know how to walk around boxes.
 - Blood warns that Clang 23.1.5 can make wrong code for some loops, and asks for 23.1.8 or
   newer. No problem was seen here.
 
-Tried on 2027-01-02 with Blood 0.0.30, Godot 4.7.2, Clang 23.1.5, three.js 0.188.0, Node 26.15.1
-and Brave 159.
+Tried on 2027-01-02 with Blood 0.0.30, Godot 4.7.2, Clang 23.1.5, three.js 0.188.0, Node 26.15.1,
+Emscripten 4.0.20 and Brave 159.
 
 ## Credits
 
@@ -160,4 +213,4 @@ All models and sounds are CC0. Thank you to:
 - [KayKit](https://kaylousberg.com) by Kay Lousberg: Adventurers, Skeletons and Dungeon Remastered
 - [Kenney](https://kenney.nl): the sounds, from the FPS and 3D Platformer starter kits
 
-three.js is under the MIT license.
+three.js and Godot are under the MIT license.

@@ -4,3 +4,4 @@ project/bin/
 project/.godot/
 project/assets/
 web/dist/
+godot-web/dist/
